@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Mon, 21 Sep 2026 15:20:11 +0800
+Subject: [PATCH] tegra-flash-helper: keep the caller-supplied CHIP_SKU
+
+flashvars carries the CHIP_SKU of the module the image was built for.  When the
+caller passes CHIP_SKU in the environment it describes the module actually in
+recovery mode, so restore it after sourcing flashvars.
+
+Upstream-Status: Pending
+---
+ tegra-flash-helper.sh | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tegra-flash-helper.sh b/tegra-flash-helper.sh
+index bd6dff5..56d704f 100644
+--- a/tegra-flash-helper.sh
++++ b/tegra-flash-helper.sh
+@@ -171,8 +171,14 @@ if [ ! -e ./flashvars ]; then
+     exit 1
+ fi
+ 
++REAL_CHIP_SKU="$CHIP_SKU"
++
+ . ./flashvars
+ 
++if [ -n "$REAL_CHIP_SKU" ]; then
++    CHIP_SKU="$REAL_CHIP_SKU"
++fi
++
+ if [ -z "$CHIPID" ]; then
+     echo "ERR: CHIPID variable not set" >&2
+     exit 1

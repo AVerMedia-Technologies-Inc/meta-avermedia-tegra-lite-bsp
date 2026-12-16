@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Mon, 21 Sep 2026 15:21:00 +0800
+Subject: [PATCH] tegra-flash-helper: select boot firmware per Orin module SKU
+
+The AVerMedia machines build a single image that flashes onto several p3701 and
+p3767 module SKUs, so the kernel DTB and the BPMP DTB have to follow the SKU
+read from the module EEPROM, including the super variants.  Also forward
+MISC_COLD_BOOT_CONFIG to tegraflash for the machines that define one.
+
+Upstream-Status: Pending
+---
+ tegra-flash-helper.sh | 35 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/tegra-flash-helper.sh b/tegra-flash-helper.sh
+index 61e6d9c..51aec86 100644
+--- a/tegra-flash-helper.sh
++++ b/tegra-flash-helper.sh
+@@ -586,11 +586,10 @@ if [ "$CHIPID" = "0x23" ]; then
+         fi
+         if ! [ "$BOARDSKU" = "0000" -o "$BOARDSKU" = "0001" -o "$BOARDSKU" = "0002" ]; then
+             BPFDTB_FILE=$(echo "$BPFDTB_FILE" | sed -e"s,3701-0000,3701-$BOARDSKU,")
++            dtb_file=$(echo "$dtb_file" | sed -e"s,p3701-0000,p3701-$BOARDSKU,")
+             if [ "$BOARDSKU" = "0005" -o "$BOARDSKU" = "0008" ]; then
+                 BCTFILE=$(echo "$BCTFILE" | sed -e"s,3701-0000,3701-$BOARDSKU,")
+                 WB0SDRAM_BCT=$(echo "$WB0SDRAM_BCT" | sed -e"s,3701-0000,3701-$BOARDSKU,")
+-            else
+-                dtb_file=$(echo "$dtb_file" | sed -e"s,p3701-0000,p3701-$BOARDSKU,")
+             fi
+         fi
+         if [ "$BOARDSKU" = "0002" -o "$BOARDSKU" = "0008" ]; then
+@@ -618,13 +617,40 @@ if [ "$CHIPID" = "0x23" ]; then
+         PMCREV="a03"
+         PMICREV="a02"
+         if [ "$BOARDSKU" = "0000" -o "$BOARDSKU" = "0002" ]; then
++            case "$BPFDTB_FILE" in
++                *super*)
++                    BPFDTB_FILE="tegra234-bpmp-3767-0000-3768-super.dtb"
++                    ;;
++                *)
++                    BPFDTB_FILE="tegra234-bpmp-3767-0000-a02-3509-a02.dtb"
++                    ;;
++            esac
+             if [ "$FAB" = "TS1" -o "$FAB" = "EB1" ]; then
+                 PINMUXREV="a01"
+                 BPFDTB_FILE="tegra234-bpmp-3767-0000-a00-3509-a02.dtb"
+                 PMCREV="a01"
+                 PMICREV="a00"
+             fi
++        else
++            dtb_file=$(echo "$dtb_file" | sed -e"s,3767-0000,3767-$BOARDSKU,")
++        fi
++
++        if [ "$BOARDSKU" = "0001" -o "$BOARDSKU" = "0003" -o "$BOARDSKU" = "0004" ]; then
++            BPFDTB_FILE=$(echo "$BPFDTB_FILE" | sed -e"s,3767-0003,3767-$BOARDSKU,")
++            if [ "$BOARDSKU" = "0004" ]; then
++                dtb_file=$(echo "$dtb_file" | sed -e"s,3767-0003,3767-0004,")
++            fi
++        elif [ "$BOARDSKU" = "0005" ]; then
++            case "$BPFDTB_FILE" in
++                *super*)
++                    BPFDTB_FILE="tegra234-bpmp-3767-0003-3768-super.dtb"
++                    ;;
++                *)
++                    BPFDTB_FILE="tegra234-bpmp-3767-0003-3509-a02.dtb"
++                    ;;
++            esac
+         fi
++
+         if [ "$BOARDSKU" = "0001" -o "$BOARDSKU" = "0003" -o "$BOARDSKU" = "0005" ]; then
+             BCTFILE="tegra234-p3767-0001-sdram-l4t.dts"
+             WB0SDRAM_BCT="tegra234-p3767-0001-wb0sdram-l4t.dts"
+@@ -795,9 +821,14 @@ spe_fw spe_t234.bin; $fsifw_binsarg \
+ tsec_fw tsec_t234.bin; \
+ tos tos-optee_t234.img; \
+ eks eks.img"
++    misc_cold_boot_arg=
++    if [ -n "$MISC_COLD_BOOT_CONFIG" ]; then
++        misc_cold_boot_arg="--misc_cold_boot_config $MISC_COLD_BOOT_CONFIG"
++    fi
+     bctargs="$UPHY_CONFIG $MINRATCHET_CONFIG \
+          --device_config $DEVICE_CONFIG \
+          --misc_config $MISC_CONFIG \
++         $misc_cold_boot_arg \
+          --scr_config $SCR_CONFIG \
+          --pinmux_config $PINMUX_CONFIG \
+          --gpioint_config $GPIOINT_CONFIG \

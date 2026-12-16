@@ -1,0 +1,33 @@
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Mon, 2 Nov 2026 17:00:00 +0800
+Subject: [PATCH] tegra-flash-helper: select the Thor T5000 PMIC config by FAB
+
+L4T R39.2 flashes P3834-0008 modules with the VDD_FUSE always-on PMIC
+config, and keeps the earlier config only for FAB 400 and below, EB0-EB8,
+TS0-TS4 and RC0-RC1. meta-tegra always uses the earlier config. Apply the
+L4T rule when the board ID is 3834 and the module SKU is 0008.
+
+Upstream-Status: Pending
+---
+ tegra-flash-helper.sh | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+--- a/tegra-flash-helper.sh
++++ b/tegra-flash-helper.sh
+@@ -688,6 +688,16 @@ elif [ "$CHIPID" = "0x26" ]; then
+             exit 1
+             ;;
+     esac
++    # P3834-0008 modules use the VDD_FUSE always-on PMIC config, except the early
++    # FABs listed below, as L4T R39.2 does.
++    if [[ "$BOARDID" =~ 3834 ]] && [ "$BOARDSKU" = "0008" ]; then
++        if ! { [[ "$FAB" =~ ^[0-9]+$ && "$FAB" -le 400 ]] || \
++               [[ "$FAB" =~ ^EB[0-8]$ ]] || \
++               [[ "$FAB" =~ ^TS[0-4]$ ]] || \
++               [[ "$FAB" =~ ^RC[0-1]$ ]]; }; then
++            PMIC_CONFIG=$(echo "$PMIC_CONFIG" | sed -e"s,-p4071-0000\.dts$,-p4071-0000-vdd-fuse-aon.dts,")
++        fi
++    fi
+     if [ -n "$RAMCODE" ]; then
+         ramcodeargs="--ramcode $RAMCODE"
+     fi

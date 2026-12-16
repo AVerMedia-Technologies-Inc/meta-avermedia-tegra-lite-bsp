@@ -1,0 +1,388 @@
+From: Jack Tsao <jack.tsao@avermedia.com>
+Date: Wed, 2 Sep 2026 11:16:58 +0800
+Subject: [PATCH] XhciControllerDxe: quiesce root ports and remove SS core
+ voltage on teardown
+
+Follow the T23x XUSB ELPG entry sequence when the controller is torn
+down: disable the connected root ports (PORTSC.PED) before the pad
+teardown, then remove the SuperSpeed core voltage only after the XUSB
+partition power gate. This fixes intermittent USB 3 enumeration failures
+on the OTG port after ExitBootServices (NVIDIA bug 5926666, upstream
+commits 8bc3f56 and 0be89a4).
+
+  * UsbPadCtl protocol: add DeInitSsVcore, implemented for T234
+  * XhciControllerDxe: resume a halted controller, disable root ports,
+    run UsbPadCtl DeInit, power gate, then call DeInitSsVcore
+
+From AVerMedia JetPack 7.2.1 commit d2cb88e.
+
+Upstream-Status: Inappropriate [AVerMedia vendor BSP customization]
+---
+diff --git a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlDxe.c b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlDxe.c
+--- a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlDxe.c
++++ b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlDxe.c
+@@ -2,7 +2,7 @@
+ 
+   Usb Pad Control Driver
+ 
+-  SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -163,10 +163,11 @@ DeviceDiscoveryNotify (
+         // Both T234 and current USB Pad controllers are handled by this path.
+         // If new hardare strings are not compatible with the T234 path new logic
+         // will be needed.
+-        Private->mUsbPadCtlProtocol.InitHw      = InitUsbHw234;
+-        Private->mUsbPadCtlProtocol.DeInitHw    = DeInitUsbHw234;
+-        Private->mUsbPadCtlProtocol.InitDevHw   = InitUsbDevHw234;
+-        Private->mUsbPadCtlProtocol.DeInitDevHw = DeInitUsbDevHw234;
++        Private->mUsbPadCtlProtocol.InitHw        = InitUsbHw234;
++        Private->mUsbPadCtlProtocol.DeInitHw      = DeInitUsbHw234;
++        Private->mUsbPadCtlProtocol.InitDevHw     = InitUsbDevHw234;
++        Private->mUsbPadCtlProtocol.DeInitDevHw   = DeInitUsbDevHw234;
++        Private->mUsbPadCtlProtocol.DeInitSsVcore = DeInitSsVcore234;
+ 
+         if (CompareGuid (NonDiscoverableProtocol->Type, &gNVIDIANonDiscoverableT234UsbPadDeviceGuid)) {
+           if (!EFI_ERROR (
+diff --git a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlPrivate.h b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlPrivate.h
+--- a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlPrivate.h
++++ b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlPrivate.h
+@@ -2,7 +2,7 @@
+ 
+   USB Pad Control Driver private structures
+ 
+-  SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -138,6 +138,11 @@ DeInitUsbHw234 (
+   IN  NVIDIA_USBPADCTL_PROTOCOL  *This
+   );
+ 
++VOID
++DeInitSsVcore234 (
++  IN  NVIDIA_USBPADCTL_PROTOCOL  *This
++  );
++
+ EFI_STATUS
+ InitUsbDevHw234 (
+   IN  NVIDIA_USBPADCTL_PROTOCOL  *This
+diff --git a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlTegra234.c b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlTegra234.c
+--- a/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlTegra234.c
++++ b/Silicon/NVIDIA/Drivers/UsbPadCtlDxe/UsbPadCtlTegra234.c
+@@ -1261,6 +1261,40 @@ DeInitUsbHw234 (
+     PadCtlWrite (Private, XUSB_PADCTL_ELPG_PROGRAM_1_0, RegData);
+ 
+     gBS->Stall (350);
++  }
++
++  return;
++}
++
++/**
++  This function removes the SuperSpeed core voltage for T234.
++
++  Call only after the XUSB partition has been power gated.
++
++  @param[in]     This                Instance of NVIDIA_USBPADCTL_PROTOCOL
++**/
++VOID
++DeInitSsVcore234 (
++  IN  NVIDIA_USBPADCTL_PROTOCOL  *This
++  )
++{
++  USBPADCTL_DXE_PRIVATE  *Private;
++  PADCTL_PLAT_CONFIG     *PlatConfig;
++  PORT_INFO              *Usb3Ports;
++  UINT32                 i, RegData;
++
++  if (NULL == This) {
++    return;
++  }
++
++  Private    = PADCTL_PRIVATE_DATA_FROM_THIS (This);
++  PlatConfig = &(Private->PlatConfig);
++  Usb3Ports  = PlatConfig->Usb3Ports;
++
++  for (i = 0; i < PlatConfig->NumSsPhys; i++) {
++    if (Usb3Ports[i].PortEnabled == FALSE) {
++      continue;
++    }
+ 
+     RegData  = PadCtlRead (Private, XUSB_PADCTL_ELPG_PROGRAM_1_0);
+     RegData |= SSPX_ELPG_VCORE_DOWN (i);
+diff --git a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.c b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.c
+--- a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.c
++++ b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.c
+@@ -2,7 +2,7 @@
+ 
+   XHCI Controller Driver
+ 
+-  SPDX-FileCopyrightText: Copyright (c) 2019-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++  SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -21,6 +21,7 @@
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UsbFalconLib.h>
+ #include <Library/TegraPlatformInfoLib.h>
++#include <Library/TimerLib.h>
+ #include <Library/HobLib.h>
+ #include <Library/PlatformResourceLib.h>
+ #include <Protocol/UsbPadCtl.h>
+@@ -102,8 +103,14 @@ OnExitBootServices (
+   UINT32                           PgState;
+   VOID                             *AcpiBase;
+   EFI_PHYSICAL_ADDRESS             BaseAddress;
++  UINTN                            Offset;
++  UINTN                            Waited;
+   UINT8                            CapLength;
+-  UINT32                           val;
++  UINT32                           UsbCmd;
++  UINT32                           UsbSts;
++  UINT32                           Port;
++  UINT32                           PortSc;
++  UINT32                           MaxPorts;
+ 
+   Private    = (XHCICONTROLLER_DXE_PRIVATE *)Context;
+   PgProtocol = NULL;
+@@ -117,37 +124,99 @@ OnExitBootServices (
+ 
+   BaseAddress = Private->XusbSoc->BaseAddress;
+   CapLength   = MmioRead8 (BaseAddress);
+-  val         = MmioRead32 (BaseAddress + CapLength);
++  UsbSts      = MmioRead32 (BaseAddress + CapLength + XUSB_OP_USBSTS);
++  MaxPorts    = MmioRead32 (BaseAddress + XUSB_CAP_HCSPARAMS1) >> HCSPARAMS1_MAXPORTS_SHIFT;
++
++  /* Resume a halted controller before disabling ports. */
++  if ((UsbSts & USBSTS_HCH) != 0) {
++    UsbCmd  = MmioRead32 (BaseAddress + CapLength);
++    UsbCmd |= XUSB_OP_USBCMD_RS;
++    MmioWrite32 (BaseAddress + CapLength, UsbCmd);
++
++    for (Waited = 0; Waited < XUSB_RUN_TIMEOUT_US; Waited += XUSB_POLL_STEP_US) {
++      MicroSecondDelay (XUSB_POLL_STEP_US);
++      UsbSts = MmioRead32 (BaseAddress + CapLength + XUSB_OP_USBSTS);
++      if ((UsbSts & USBSTS_HCH) == 0) {
++        break;
++      }
++    }
+ 
+-  val = 0;
+-  MmioWrite32 (BaseAddress + CapLength, val);
++    if (Waited >= XUSB_RUN_TIMEOUT_US) {
++      DEBUG ((DEBUG_ERROR, "Xhci: controller did not resume, usbsts %x\r\n", UsbSts));
++      goto StopController;
++    }
++  }
+ 
+-  val = MmioRead32 (BaseAddress + CapLength + XUSB_OP_USBSTS);
+-  DEBUG ((DEBUG_ERROR, "Xhci OnExitBootServices usbsts after stop write: %x\r\n", val));
++  for (Port = 0; Port < MaxPorts; Port++) {
++    Offset = XUSB_OP_PORTSC_BASE + ((UINTN)Port * XUSB_OP_PORTSC_STRIDE);
++    PortSc = MmioRead32 (BaseAddress + CapLength + Offset);
++    if (((PortSc & PORTSC_CCS) == 0) || ((PortSc & PORTSC_PED) == 0)) {
++      continue;
++    }
+ 
+-  /* Do UsbPadCtlDxe DeInit */
+-  Private->mUsbPadCtlProtocol->DeInitHw (Private->mUsbPadCtlProtocol);
++    PortSc &= PORTSC_PRESERVE;
++    PortSc |= PORTSC_PED;
++    MmioWrite32 (BaseAddress + CapLength + Offset, PortSc);
+ 
+-  Status = gBS->HandleProtocol (Private->ControllerHandle, &gNVIDIAPowerGateNodeProtocolGuid, (VOID **)&PgProtocol);
+-  if (EFI_ERROR (Status)) {
+-    return;
++    for (Waited = 0; Waited < XUSB_PORT_DISABLE_TIMEOUT_US; Waited += XUSB_POLL_STEP_US) {
++      MicroSecondDelay (XUSB_POLL_STEP_US);
++      PortSc = MmioRead32 (BaseAddress + CapLength + Offset);
++      if ((PortSc & PORTSC_PED) == 0) {
++        break;
++      }
++    }
++
++    if ((PortSc & PORTSC_PED) != 0) {
++      DEBUG ((
++        DEBUG_ERROR,
++        "Xhci: port %u disable timed out, portsc %x\r\n",
++        Port + 1,
++        PortSc
++        ));
++    }
+   }
+ 
+-  for (Index = 0; Index < PgProtocol->NumberOfPowerGates; Index++) {
+-    Status = PgProtocol->GetState (PgProtocol, PgProtocol->PowerGateId[Index], &PgState);
+-    if (EFI_ERROR (Status)) {
+-      return;
++StopController:
++  UsbCmd  = MmioRead32 (BaseAddress + CapLength);
++  UsbCmd &= ~XUSB_OP_USBCMD_RS;
++  MmioWrite32 (BaseAddress + CapLength, UsbCmd);
++
++  for (Waited = 0; Waited < XUSB_HALT_TIMEOUT_US; Waited += XUSB_POLL_STEP_US) {
++    MicroSecondDelay (XUSB_POLL_STEP_US);
++    UsbSts = MmioRead32 (BaseAddress + CapLength + XUSB_OP_USBSTS);
++    if ((UsbSts & USBSTS_HCH) != 0) {
++      break;
+     }
++  }
+ 
+-    if (PgState == CmdPgStateOn) {
+-      Status = PgProtocol->Assert (PgProtocol, PgProtocol->PowerGateId[Index]);
++  if (Waited >= XUSB_HALT_TIMEOUT_US) {
++    DEBUG ((DEBUG_ERROR, "Xhci: controller did not halt, usbsts %x\r\n", UsbSts));
++  }
++
++  /* Do UsbPadCtlDxe DeInit */
++  Private->mUsbPadCtlProtocol->DeInitHw (Private->mUsbPadCtlProtocol);
++
++  Status = gBS->HandleProtocol (Private->ControllerHandle, &gNVIDIAPowerGateNodeProtocolGuid, (VOID **)&PgProtocol);
++  if (!EFI_ERROR (Status)) {
++    for (Index = 0; Index < PgProtocol->NumberOfPowerGates; Index++) {
++      Status = PgProtocol->GetState (PgProtocol, PgProtocol->PowerGateId[Index], &PgState);
+       if (EFI_ERROR (Status)) {
+-        DEBUG ((DEBUG_ERROR, "Xhci Assert pg fail: %d\r\n", PgProtocol->PowerGateId[Index]));
+-        return;
++        break;
++      }
++
++      if (PgState == CmdPgStateOn) {
++        Status = PgProtocol->Assert (PgProtocol, PgProtocol->PowerGateId[Index]);
++        if (EFI_ERROR (Status)) {
++          DEBUG ((DEBUG_ERROR, "Xhci Assert pg fail: %d\r\n", PgProtocol->PowerGateId[Index]));
++          break;
++        }
+       }
+     }
+   }
+ 
++  /* The pads are clamped, so the core voltage can go now */
++  Private->mUsbPadCtlProtocol->DeInitSsVcore (Private->mUsbPadCtlProtocol);
++
+   DeviceDiscoveryHideResources (Private->ControllerHandle);
+ }
+ 
+diff --git a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.inf b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.inf
+--- a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.inf
++++ b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.inf
+@@ -2,7 +2,7 @@
+ #
+ #  XHCI Controller Driver
+ #
+-#  SPDX-FileCopyrightText: Copyright (c) 2019-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++#  SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ #
+ #  SPDX-License-Identifier: BSD-2-Clause-Patent
+ #
+@@ -40,6 +40,7 @@
+   DeviceTreeHelperLib
+   UsbFalconLib
+   TegraPlatformInfoLib
++  TimerLib
+ 
+ [Protocols]
+   gEdkiiNonDiscoverableDeviceProtocolGuid
+diff --git a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerPrivate.h b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerPrivate.h
+--- a/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerPrivate.h
++++ b/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerPrivate.h
+@@ -2,7 +2,7 @@
+ 
+   XHCI Controller Driver private structures
+ 
+-  SPDX-FileCopyrightText: Copyright (c) 2019-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++  SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -49,8 +49,41 @@
+ #define XUSB_CFG_AXI_CFG_0  _MK_ADDR_CONST(0x000000F8)
+ 
+ #define XUSB_OP_USBSTS  _MK_ADDR_CONST(0x00000004)
+-#define USBSTS_CNR      (1 << 11)
+-#define USBSTS_HCE      (1 << 12)
++#define USBSTS_HCH      BIT0
++#define USBSTS_CNR      BIT11
++#define USBSTS_HCE      BIT12
++
++#define XUSB_CAP_HCSPARAMS1        _MK_ADDR_CONST(0x00000004)
++#define HCSPARAMS1_MAXPORTS_SHIFT  24
++
++#define XUSB_OP_PORTSC_BASE    _MK_ADDR_CONST(0x00000400)
++#define XUSB_OP_PORTSC_STRIDE  _MK_ADDR_CONST(0x00000010)
++
++/* PORTSC.PED is RW1CS: write one to disable. */
++#define PORTSC_CCS    BIT0
++#define PORTSC_PED    BIT1
++#define PORTSC_OCA    BIT3
++#define PORTSC_PLS    (BIT5 | BIT6 | BIT7 | BIT8)
++#define PORTSC_PP     BIT9
++#define PORTSC_SPEED  (BIT10 | BIT11 | BIT12 | BIT13)
++#define PORTSC_PIC    (BIT14 | BIT15)
++#define PORTSC_WCE    BIT25
++#define PORTSC_WDE    BIT26
++#define PORTSC_WOE    BIT27
++#define PORTSC_DR     BIT30
++
++/* Preserve PORTSC RO and RWS fields during read-modify-write. */
++#define PORTSC_WAKE      (PORTSC_WCE | PORTSC_WDE | PORTSC_WOE)
++#define PORTSC_RO        (PORTSC_CCS | PORTSC_OCA | PORTSC_SPEED | PORTSC_DR)
++#define PORTSC_RWS       (PORTSC_PLS | PORTSC_PP | PORTSC_PIC | PORTSC_WAKE)
++#define PORTSC_PRESERVE  (PORTSC_RO | PORTSC_RWS)
++
++#define XUSB_HALT_TIMEOUT_US          16000
++#define XUSB_RUN_TIMEOUT_US           16000
++#define XUSB_PORT_DISABLE_TIMEOUT_US  10000
++#define XUSB_POLL_STEP_US             50
++
++#define XUSB_OP_USBCMD_RS  BIT0
+ 
+ #define XUSB_BASE_ADDR_SHIFT  15
+ #define XUSB_BASE_ADDR_MASK   0x1ffff
+diff --git a/Silicon/NVIDIA/Include/Protocol/UsbPadCtl.h b/Silicon/NVIDIA/Include/Protocol/UsbPadCtl.h
+--- a/Silicon/NVIDIA/Include/Protocol/UsbPadCtl.h
++++ b/Silicon/NVIDIA/Include/Protocol/UsbPadCtl.h
+@@ -1,7 +1,7 @@
+ /** @file
+   Usb Pad Control Protocol
+ 
+-  SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -71,11 +71,25 @@ VOID
+   IN  NVIDIA_USBPADCTL_PROTOCOL  *This
+   );
+ 
++/**
++  This function removes the SuperSpeed core voltage for specific Chip.
++
++  Call only after the XUSB partition has been power gated.
++
++  @param[in]     This                Instance of NVIDIA_USBPADCTL_PROTOCOL
++**/
++typedef
++VOID
++(EFIAPI *USBPADCTL_DEINIT_SS_VCORE)(
++  IN  NVIDIA_USBPADCTL_PROTOCOL  *This
++  );
++
+ struct _NVIDIA_USBPADCTL_PROTOCOL {
+-  USBPADCTL_INIT_HW          InitHw;
+-  USBPADCTL_DEINIT_HW        DeInitHw;
+-  USBPADCTL_INIT_DEV_HW      InitDevHw;
+-  USBPADCTL_DEINIT_DEV_HW    DeInitDevHw;
++  USBPADCTL_INIT_HW            InitHw;
++  USBPADCTL_DEINIT_HW          DeInitHw;
++  USBPADCTL_INIT_DEV_HW        InitDevHw;
++  USBPADCTL_DEINIT_DEV_HW      DeInitDevHw;
++  USBPADCTL_DEINIT_SS_VCORE    DeInitSsVcore;
+ };
+ 
+ extern EFI_GUID  gNVIDIAUsbPadCtlProtocolGuid;

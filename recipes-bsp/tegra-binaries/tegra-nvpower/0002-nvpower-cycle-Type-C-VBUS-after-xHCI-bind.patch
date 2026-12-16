@@ -1,0 +1,87 @@
+From: lokofan <loko.fan@avermedia.com>
+Date: Tue, 27 Oct 2026 00:00:00 +0800
+Subject: [PATCH] nvpower: cycle Type-C VBUS after xHCI bind (NV WAR)
+
+Apply the NVIDIA workaround for Bug 6380424, adapted for D331. The CCG PD
+controller is on the always-on rail, so J82 VBUS stays up across a Thor
+power cycle and a SuperSpeed device can fall back to USB 2.0. The
+workaround drops P0 VBUS for 250 ms once per boot through the CCG HPI
+PORT_ENABLE register. It runs only when cvb is p4071.
+
+From AVerMedia JetPack 7.2.1 commits 05291ba and f082b34.
+https://jira.avermedia.com/browse/AVTJETSON-1376
+
+Upstream-Status: Inappropriate [AVerMedia vendor BSP customization]
+---
+diff --git a/etc/systemd/nvpower.sh b/etc/systemd/nvpower.sh
+--- a/etc/systemd/nvpower.sh
++++ b/etc/systemd/nvpower.sh
+@@ -654,6 +654,60 @@ function war_cap_se_clock_to_fmax_at_vmin()
+ 	fi
+ }
+ 
++# Bug 6380424: J82 VBUS (CCG8, always-on rail) survives a Thor power cycle,
++# so a SuperSpeed device may fall back to USB 2.0 before the host is up.
++# Re-cycle J82 VBUS via CCG HPI PORT_ENABLE once per boot, after the
++# built-in tegra-xusb has bound.
++#
++# AVerMedia D331 (compatible p4071-0000+p3834-0008, so cvb is p4071):
++# - ucsi_ccg is already bound to 0x08 when this runs, so i2ctransfer
++#   needs -f; without it every access fails with EBUSY and this returns
++#   silently.
++# - Only P0 has to be enabled; the other port bits are restored as read.
++# - Every skip is logged so the result shows up in the nvpower journal.
++function war_j82_vbus_cycle()
++{
++	local pd pe pe_off i
++
++	[[ "${cvb}" =~ p4071 ]] || return 0
++
++	# Once per boot: a manual nvpower restart must not pull J82 again.
++	( set -o noclobber; : > /run/nvpower-j82-vbus-cycled ) 2>/dev/null || return 0
++
++	# i2c-tegra is a module; give the CCG HPI bus up to 3 s to appear.
++	for i in $(seq 30); do
++		[ -c /dev/i2c-2 ] && break
++		sleep 0.1
++	done
++	if [ ! -c /dev/i2c-2 ]; then
++		echo "${SCRIPT_NAME}: J82 VBUS cycle skipped, /dev/i2c-2 not found"
++		return 0
++	fi
++
++	# P0 PD_STATUS 0x1008: require source role (bit 8) and no contract
++	# (bit 10); J82 can also be a PD sink feeding VIN.
++	pd=$(i2ctransfer -f -y 2 w2@0x08 0x08 0x10 r4 2>/dev/null)
++	set -- ${pd}
++	if ! { [ $# -eq 4 ] && [ $(( $2 & 0x05 )) -eq 1 ]; }; then
++		echo "${SCRIPT_NAME}: J82 VBUS cycle skipped, PD_STATUS='${pd}'"
++		return 0
++	fi
++
++	# PORT_ENABLE 0x002C: bit0 = P0 (J82), bit1 = P1 (J81); P0 must be set.
++	pe=$(i2ctransfer -f -y 2 w2@0x08 0x2c 0x00 r1 2>/dev/null)
++	if [ -z "${pe}" ] || [ $(( pe & 0x01 )) -eq 0 ]; then
++		echo "${SCRIPT_NAME}: J82 VBUS cycle skipped, PORT_ENABLE='${pe}'"
++		return 0
++	fi
++	pe_off=$(printf '0x%02x' $(( pe & ~0x01 & 0xff )))
++
++	i2ctransfer -f -y 2 w3@0x08 0x2c 0x00 "${pe_off}" || return 0
++	sleep 0.25
++	i2ctransfer -f -y 2 w3@0x08 0x2c 0x00 "${pe}" ||
++		echo "${SCRIPT_NAME} - ERROR: J82 re-enable failed; PORT_ENABLE may stay ${pe_off}" >&2
++	echo "${SCRIPT_NAME}: J82 VBUS cycled (Bug 6380424), PD_STATUS='${pd}' PORT_ENABLE=${pe}"
++}
++
+ SOCFAMILY=""
+ 
+ set_socfamily
+@@ -919,6 +973,7 @@ if [[ "$#" -eq 0 ]]; then
+ 	setup_hwmon
+ 	setup_actmon
+ 	war_cap_se_clock_to_fmax_at_vmin
++	war_j82_vbus_cycle
+ 
+ 	# In case udev subsystem is not ready during early system boot, but devices
+ 	# are already added into the kernel or bounded to drivers. Explicitly trigger

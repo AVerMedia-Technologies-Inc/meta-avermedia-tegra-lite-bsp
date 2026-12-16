@@ -1,0 +1,60 @@
+From: lokofan <loko.fan@avermedia.com>
+Date: Tue, 1 Sep 2026 13:48:06 +0800
+Subject: [PATCH] TerminalDxe: do not assert on a stray CSI byte
+
+UnicodeToEfiKey() sets InputState to INPUT_STATE_CSI when it receives the
+C1 control character CSI (0x9B), but the switch on InputState does not
+handle that state. The next byte reaches the default case and hits
+ASSERT (FALSE), which resets the platform.
+
+With bootloader A/B redundancy the reset aborts the trial boot of the
+selected chain, so MB1 marks it unbootable and a boot slot switch fails.
+The flag survives a warm reboot until the board is power cycled.
+
+  * Treat CSI as the two character sequence ESC '['
+  * Log the unexpected state and flush instead of asserting
+
+From AVerMedia JetPack 7.2.1 commit 4f6679d.
+https://jira.avermedia.com/browse/OOB-848
+
+Upstream-Status: Inappropriate [AVerMedia vendor BSP customization]
+---
+diff --git a/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConIn.c b/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConIn.c
+--- a/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConIn.c
++++ b/MdeModulePkg/Universal/Console/TerminalDxe/TerminalConIn.c
+@@ -2087,9 +2087,17 @@ UnicodeToEfiKey (
+ 
+       default:
+         //
+-        // Invalid state. This should never happen.
++        // Invalid state.  Do not assert here: the terminal input state
++        // machine is driven by untrusted serial data, so an unexpected state
++        // must be recovered from rather than being treated as a fatal error.
++        // Asserting resets the platform, which on an A/B system makes the boot
++        // chain under test look unbootable.
+         //
+-        ASSERT (FALSE);
++        DEBUG ((
++          DEBUG_ERROR,
++          "TerminalConIn: unexpected InputState 0x%02x, resetting state machine\n",
++          TerminalDevice->InputState
++          ));
+ 
+         UnicodeToEfiKeyFlushState (TerminalDevice);
+ 
+@@ -2101,7 +2109,14 @@ UnicodeToEfiKey (
+     }
+ 
+     if (UnicodeChar == CSI) {
+-      TerminalDevice->InputState = INPUT_STATE_CSI;
++      //
++      // The C1 control character CSI (0x9B) is equivalent to the two-character
++      // sequence ESC '['.  Enter the same state so that the following bytes are
++      // parsed by the existing CSI handler.  Setting INPUT_STATE_CSI here would
++      // leave the state machine in a state that the switch above does not
++      // enumerate, which used to fall through to the default case.
++      //
++      TerminalDevice->InputState = INPUT_STATE_ESC | INPUT_STATE_LEFTOPENBRACKET;
+     }
+ 
+     if (TerminalDevice->InputState != INPUT_STATE_DEFAULT) {

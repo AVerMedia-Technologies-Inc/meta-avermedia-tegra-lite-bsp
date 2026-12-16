@@ -1,0 +1,1 @@
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="nvvrs-pseq-rtc", ATTR{power/wakeup}="disabled"

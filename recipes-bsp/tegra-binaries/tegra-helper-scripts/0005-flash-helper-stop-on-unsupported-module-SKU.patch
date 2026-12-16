@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Mon, 9 Nov 2026 17:00:00 +0800
+Subject: [PATCH] tegra-flash-helper: stop on an unsupported module SKU
+
+A machine can set SUPPORTED_BOARDSKUS in flashvars to the module SKUs that
+it supports. When the SKU read from the module EEPROM is not in the list,
+the flash stops with an error. A SKU given in BOARDSKU is not checked, so
+signing and BUP generation are not changed.
+
+Upstream-Status: Inappropriate [AVerMedia specific]
+---
+ tegra-flash-helper.sh | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tegra-flash-helper.sh b/tegra-flash-helper.sh
+index d4ef485..261a58b 100644
+--- a/tegra-flash-helper.sh
++++ b/tegra-flash-helper.sh
+@@ -489,6 +489,10 @@ elif [ -n "$have_boardinfo" ]; then
+         echo "ERR: actual board SKU $BOARDSKU does not match expected board SKU $CHECK_BOARDSKU" >&2
+         exit 1;
+     fi
++    if [ -n "$SUPPORTED_BOARDSKUS" ] && ! echo " $SUPPORTED_BOARDSKUS " | grep -q " $BOARDSKU "; then
++        echo "ERR: module SKU $BOARDSKU is not supported by this MACHINE (supported: $SUPPORTED_BOARDSKUS)" >&2
++        exit 1;
++    fi
+ fi
+ if [ -n "$BOARDREV" ]; then
+     board_revision="$BOARDREV"
+-- 
+2.43.0

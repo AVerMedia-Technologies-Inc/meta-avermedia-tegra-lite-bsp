@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Mon, 21 Sep 2026 15:20:27 +0800
+Subject: [PATCH] tegra-flash-helper: compare board ID and SKU as strings
+
+BOARDID and BOARDSKU are zero-padded four-digit fields read from the module
+EEPROM.  String comparison matches them exactly and keeps the check working for
+modules whose fields are not purely numeric.
+
+Upstream-Status: Pending
+---
+ tegra-flash-helper.sh | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tegra-flash-helper.sh b/tegra-flash-helper.sh
+index 56d704f..61e6d9c 100644
+--- a/tegra-flash-helper.sh
++++ b/tegra-flash-helper.sh
+@@ -460,7 +460,7 @@ if [ -n "$BOARDID" ]; then
+ else
+     boardid="${board_info[BOARDID]}"
+     BOARDID="$boardid"
+-    if [ -n "$CHECK_BOARDID" -a "$BOARDID" -ne "$CHECK_BOARDID" ]; then
++    if [ -n "$CHECK_BOARDID" ] && [ "$BOARDID" != "$CHECK_BOARDID" ]; then
+         echo "ERR: actual board ID $BOARDID does not match expected board ID $CHECK_BOARDID" >&2
+         exit 1;
+     fi
+@@ -485,7 +485,7 @@ if [ -n "$BOARDSKU" ]; then
+ elif [ -n "$have_boardinfo" ]; then
+     board_sku="${board_info[BOARDSKU]}"
+     BOARDSKU="$board_sku"
+-    if [ -n "$CHECK_BOARDSKU" -a "$BOARDSKU" -ne "$CHECK_BOARDSKU" ]; then
++    if [ -n "$CHECK_BOARDSKU" ] && [ "$BOARDSKU" != "$CHECK_BOARDSKU" ]; then
+         echo "ERR: actual board SKU $BOARDSKU does not match expected board SKU $CHECK_BOARDSKU" >&2
+         exit 1;
+     fi

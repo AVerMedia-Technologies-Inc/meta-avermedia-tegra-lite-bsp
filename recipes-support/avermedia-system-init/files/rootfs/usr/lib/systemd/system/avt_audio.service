@@ -1,0 +1,12 @@
+[Unit]
+Description=Alc5616 initial
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=/usr/sbin/Alc5616.sh
+TimeoutSec=0
+RemainAfterExit=true
+
+[Install]
+WantedBy=multi-user.target

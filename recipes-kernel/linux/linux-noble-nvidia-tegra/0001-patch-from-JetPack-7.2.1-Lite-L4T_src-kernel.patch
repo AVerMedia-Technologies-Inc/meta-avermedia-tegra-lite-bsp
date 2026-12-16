@@ -1,0 +1,3581 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShiShiun Chen <shishiun.chen@avermedia.com>
+Date: Tue, 15 Dec 2026 16:20:43 +0800
+Subject: [PATCH] patch from JetPack 7.2.1 L4T_src kernel (Lite).
+
+Generated from JetPack_all_in_one b07a3234 (AVERMEDIA_JETPACK-R4.1.11.7.2.1) with the
+source tier table tier_table.conf:
+the NVIDIA sources -> Lite, the L4T_src overlay at 3101bfbe applied to
+the NVIDIA sources in the L4T submodule at c88ce949.
+
+Upstream-Status: Inappropriate [AVerMedia vendor BSP customization]
+---
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index 61db401..a2388b5 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -597,6 +597,7 @@ CONFIG_IPMI_SI=m
+ CONFIG_HW_RANDOM_VIRTIO=m
+ CONFIG_TCG_TPM=y
+ CONFIG_TCG_TIS=m
++CONFIG_TCG_TIS_CORE=y
+ CONFIG_TCG_TIS_SPI=m
+ CONFIG_TCG_TIS_SPI_CR50=y
+ CONFIG_TCG_TIS_I2C_CR50=m
+@@ -1085,6 +1086,7 @@ CONFIG_SND_SOC_MSM8916_WCD_ANALOG=m
+ CONFIG_SND_SOC_MSM8916_WCD_DIGITAL=m
+ CONFIG_SND_SOC_RK817=m
+ CONFIG_SND_SOC_RT5640=m
++CONFIG_SND_SOC_RT5616=m
+ CONFIG_SND_SOC_RT5659=m
+ CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m
+ CONFIG_SND_SOC_SIMPLE_MUX=m
+@@ -1150,6 +1152,7 @@ CONFIG_USB_SERIAL_CP210X=m
+ CONFIG_USB_SERIAL_FTDI_SIO=m
+ CONFIG_USB_SERIAL_GARMIN=m
+ CONFIG_USB_SERIAL_OPTION=m
++CONFIG_USB_SERIAL_PL2303=m
+ CONFIG_USB_QCOM_EUD=m
+ CONFIG_USB_HSIC_USB3503=y
+ CONFIG_USB_ONBOARD_HUB=m
+@@ -1787,3 +1790,22 @@ CONFIG_CORESIGHT_CPU_DEBUG=m
+ CONFIG_CORESIGHT_CTI=m
+ CONFIG_CORESIGHT_TRBE=m
+ CONFIG_MEMTEST=y
++CONFIG_SND_SOC_TLV320AIC3X=m
++CONFIG_SND_SOC_TLV320AIC3X_I2C=m
++# enable iam20680 sensor driver
++CONFIG_INV_MPU6050_I2C=m
++CONFIG_CAN_MCP251X=y      # Enable MCP251XFD
++CONFIG_CAN_MCP251XFD=y    # Enable MCP251XFD
++CONFIG_EQOS_DISABLE_EEE=y # avoid eth speeddown
++CONFIG_TYPEC_PI5USB31213A=m
++CONFIG_SENSORS_TMP401=m
++CONFIG_INV_ICM42607_I2C=m
++CONFIG_SQUASHFS_XATTR=y
++CONFIG_IWLWIFI=m
++CONFIG_IWLWIFI_LEDS=y
++CONFIG_IWLWIFI_OPMODE_MODULAR=y
++CONFIG_IWLMVM=m
++CONFIG_IWLDVM=m
++CONFIG_FW_LOADER_COMPRESS=y
++CONFIG_FW_LOADER_COMPRESS_ZSTD=y
++
+diff --git a/drivers/iio/imu/Kconfig b/drivers/iio/imu/Kconfig
+index 52a155f..1153c17 100644
+--- a/drivers/iio/imu/Kconfig
++++ b/drivers/iio/imu/Kconfig
+@@ -112,3 +112,15 @@ config IIO_ADIS_LIB_BUFFER
+ 	help
+ 	  A set of buffer helper functions for the Analog Devices ADIS* device
+ 	  family.
++
++config INV_ICM42607_I2C
++	tristate "ICM-42607 6-Axis IMU Sensor"
++	depends on I2C && IIO
++	select IIO_BUFFER
++	select IIO_TRIGGERED_BUFFER
++	help
++	  Say Y here to build support for the Invensense ICM-42607 6-axis
++	  accelerometer and gyroscope sensor.
++
++	  To compile this driver as a module, choose M here:
++	  the module will be called icm42607.
+diff --git a/drivers/iio/imu/Makefile b/drivers/iio/imu/Makefile
+index 7e2d7d5..1f86c1e 100644
+--- a/drivers/iio/imu/Makefile
++++ b/drivers/iio/imu/Makefile
+@@ -29,3 +29,5 @@ obj-$(CONFIG_KMX61) += kmx61.o
+ 
+ obj-y += st_lsm6dsx/
+ obj-y += st_lsm9ds0/
++
++obj-$(CONFIG_INV_ICM42607_I2C)	+= inv_icm42607_i2c.o
+diff --git a/drivers/iio/imu/inv_icm42607_i2c.c b/drivers/iio/imu/inv_icm42607_i2c.c
+new file mode 100644
+index 0000000..7d5c77e
+--- /dev/null
++++ b/drivers/iio/imu/inv_icm42607_i2c.c
+@@ -0,0 +1,661 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* SPDX-FileCopyrightText: Copyright (c) 2025-2026, AVerMedia Technologies, Inc. All rights reserved. */
++
++#include <linux/module.h>
++#include <linux/i2c.h>
++#include <linux/regmap.h>
++#include <linux/iio/iio.h>
++#include <linux/iio/buffer.h>
++#include <linux/iio/sysfs.h>
++#include <linux/iio/triggered_buffer.h>
++#include <linux/iio/trigger_consumer.h>
++#include <linux/iio/trigger.h>
++#include <linux/of_device.h>
++#include <linux/of_irq.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/pm.h>
++#include <linux/pm_runtime.h>
++#include <linux/gpio/consumer.h>
++
++#define ICM42607_REG_WHO_AM_I                   0x75
++
++#define ICM42607_T_WHO_AM_I_VAL                 0x68
++#define ICM42607_P_WHO_AM_I_VAL                 0x60
++        
++#define ICM42607_REG_TEMP_DATA0                 0x07
++#define ICM42607_REG_ACCEL_DATA_X1              0x0B
++#define ICM42607_REG_ACCEL_DATA_X0              0x0C
++#define ICM42607_REG_ACCEL_DATA_Y1              0x0D
++#define ICM42607_REG_ACCEL_DATA_Y0              0x0E
++#define ICM42607_REG_ACCEL_DATA_Z1              0x0F
++#define ICM42607_REG_ACCEL_DATA_Z0              0x10
++#define ICM42607_REG_GYRO_DATA_X1               0x11
++#define ICM42607_REG_GYRO_DATA_X0               0x12
++#define ICM42607_REG_GYRO_DATA_Y1               0x13
++#define ICM42607_REG_GYRO_DATA_Y0               0x14
++#define ICM42607_REG_GYRO_DATA_Z1               0x15
++#define ICM42607_REG_GYRO_DATA_Z0               0x16
++#define ICM42607_REG_FIFO_COUNTH                0x3D
++#define ICM42607_REG_FIFO_COUNTL                0x3E
++#define ICM42607_REG_FIFO_DATA                  0x3F
++#define ICM42607_REG_FIFO_CONFIG1               0x28
++#define ICM42607_REG_FIFO_CONFIG2               0x29
++#define ICM42607_REG_SIGNAL_PATH_RESET          0x02
++#define ICM42607_REG_GYRO_CONFIG0               0x20
++#define ICM42607_REG_ACCEL_CONFIG0              0x21
++#define ICM42607_REG_INT_SOURCE0                0x2B
++#define ICM42607_REG_INT_SOURCE1                0x2C
++#define ICM42607_REG_INT_SOURCE3                0x2D
++#define ICM42607_REG_INT_SOURCE4                0x2E
++#define ICM42607_REG_PWR_MGMT0                  0x1F
++#define ICM42607_REG_INT_STATUS2                0x3B
++
++#define ICM42607_FIFO_CONFIG1_DEFAULT           0x40 /* FIFO enable */
++#define ICM42607_FIFO_WATERMARK                 16 /* Number of samples before triggering interrupt */
++#define ICM42607_FIFO_RESET_MASK                0x04 /* FIFO Reset bit in SIGNAL_PATH_RESET */
++
++#define ICM42607_REG_SELFTEST                   0x14
++#define ICM42607_REG_ST_STATUS1                 0x63
++
++#define ICM42607_PWR_MGMT0_WAKE                 0x0A ///< Accel/Gyro Low Noise
++#define ICM42607_PWR_MGMT0_WAKE_IDLE            0x0F ///< Accel/Gyro Low Noise + IDLE
++#define ICM42607_PWR_MGMT0_SLEEP                0x7F ///< Power saving
++#define ICM42607_PWR_MGMT0_DEEP_SLEEP           0x90 ///< All OFF
++
++#define ICM42607_FIFO_CONFIG1_STREAM 0x40 // FIFO Enable, Stream mode
++
++#define ICM42607_INT_SOURCE0_UI_DRDY  0x01
++#define ICM42607_INT_SOURCE0_FIFO_THS 0x02
++#define ICM42607_INT_SOURCE0_FIFO_FULL 0x04
++
++#define ICM42607_INT_STATUS2_FIFO_OVERFLOW_MASK 0x01
++
++static const int icm42607_gyro_odr_table[][2] = {
++	{1600, 0x5},
++	{800,  0x6},
++	{400,  0x7},
++	{200,  0x8},
++	{100,  0x9},
++	{50,   0xA},
++	{25,   0xB},
++	{12,   0xC},
++};
++
++static const int icm42607_accel_odr_table[][2] = {
++	{1600, 0x5},
++	{800,  0x6},
++	{400,  0x7},
++	{200,  0x8},
++	{100,  0x9},
++	{50,   0xA},
++	{25,   0xB},
++	{12,   0xC},
++	{6,    0xD},
++	{3,    0xE},
++	{1,    0xF},
++};
++
++#define ICM42607_CHANNEL(_type, _index, _address, _modifier) { \
++	.type = _type, \
++	.modified = 1, \
++	.channel2 = _modifier, \
++	.address = _address, \
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) | \
++			      BIT(IIO_CHAN_INFO_SCALE) | \
++			      BIT(IIO_CHAN_INFO_SAMP_FREQ), \
++	.scan_index = _index, \
++	.scan_type = { \
++		.sign = 's', \
++		.realbits = 16, \
++		.storagebits = 16, \
++		.shift = 0, \
++		.endianness = IIO_BE, \
++	}, \
++}
++
++struct icm42607_data {
++	struct regmap *regmap;
++	struct i2c_client *client;
++	struct gpio_desc *int_gpio;
++	int irq;
++	struct iio_trigger *trig;
++	int accel_odr; // Hz
++	int gyro_odr;  // Hz
++	int accel_fs;  // FS_SEL值
++	int gyro_fs;   // FS_SEL值
++};
++
++static int icm42607_fifo_reset(struct icm42607_data *data)
++{
++	return regmap_update_bits(data->regmap, ICM42607_REG_SIGNAL_PATH_RESET,
++				ICM42607_FIFO_RESET_MASK, ICM42607_FIFO_RESET_MASK);
++}
++
++static int icm42607_set_power_state(struct icm42607_data *data, bool on)
++{
++	return regmap_write(data->regmap, ICM42607_REG_PWR_MGMT0,
++				on ? ICM42607_PWR_MGMT0_WAKE : ICM42607_PWR_MGMT0_SLEEP);
++}
++
++static int icm42607_read_raw(struct iio_dev *indio_dev,
++			      struct iio_chan_spec const *chan,
++			      int *val, int *val2, long mask)
++{
++	struct icm42607_data *data = iio_priv(indio_dev);
++	u8 buf[2];
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ret = regmap_bulk_read(data->regmap, chan->address, buf, 2);
++		if (ret < 0)
++			return ret;
++
++		*val = sign_extend32(be16_to_cpup((__be16 *)buf), 15);
++		return IIO_VAL_INT;
++
++	case IIO_CHAN_INFO_SCALE:
++		if (chan->type == IIO_ACCEL) {
++			switch (data->accel_fs) {
++			case 0: // ±16g
++				*val = 0;
++				*val2 = 488;
++				break;
++			case 1: // ±8g
++				*val = 0;
++				*val2 = 244;
++				break;
++			case 2: // ±4g
++				*val = 0;
++				*val2 = 122;
++				break;
++			case 3: // ±2g
++				*val = 0;
++				*val2 = 61;
++				break;
++			default:
++				return -EINVAL;
++			}
++			return IIO_VAL_INT_PLUS_MICRO;
++		} else if (chan->type == IIO_ANGL_VEL) {
++			switch (data->gyro_fs) {
++			case 0: // ±2000 dps
++				*val = 70;
++				*val2 = 0;
++				break;
++			case 1: // ±1000 dps
++				*val = 35;
++				*val2 = 0;
++				break;
++			case 2: // ±500 dps
++				*val = 17;
++				*val2 = 500000;
++				break;
++			case 3: // ±250 dps
++				*val = 8;
++				*val2 = 750000;
++				break;
++			default:
++				return -EINVAL;
++			}
++			return IIO_VAL_INT_PLUS_MICRO;
++		}
++		return -EINVAL;
++
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		if (chan->type == IIO_ACCEL) {
++			*val = data->accel_odr;
++		} else if (chan->type == IIO_ANGL_VEL) {
++			*val = data->gyro_odr;
++		} else {
++			return -EINVAL;
++		}
++		*val2 = 0;
++		return IIO_VAL_INT;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static int icm42607_write_raw(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan,
++			       int val, int val2, long mask)
++{
++	struct icm42607_data *data = iio_priv(indio_dev);
++	unsigned int reg, fs_shift = 5;
++	int i, ret, odr_val = -1, fs_val = -1;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		switch (chan->type) {
++		case IIO_ACCEL:
++			for (i = 0; i < ARRAY_SIZE(icm42607_accel_odr_table); i++) {
++				if (icm42607_accel_odr_table[i][0] == val) {
++					odr_val = icm42607_accel_odr_table[i][1];
++					break;
++				}
++			}
++			if (odr_val < 0)
++				return -EINVAL;
++			reg = ICM42607_REG_ACCEL_CONFIG0;
++			break;
++
++		case IIO_ANGL_VEL:
++			for (i = 0; i < ARRAY_SIZE(icm42607_gyro_odr_table); i++) {
++				if (icm42607_gyro_odr_table[i][0] == val) {
++					odr_val = icm42607_gyro_odr_table[i][1];
++					break;
++				}
++			}
++			if (odr_val < 0)
++				return -EINVAL;
++			reg = ICM42607_REG_GYRO_CONFIG0;
++			break;
++
++		default:
++			return -EINVAL;
++		}
++
++		// 保留 FS_SEL (bit6:5)，只更新 ODR (bit3:0)
++		ret = regmap_update_bits(data->regmap, reg, GENMASK(3, 0), odr_val);
++		if (ret)
++			return ret;
++
++		if (chan->type == IIO_ACCEL)
++			data->accel_odr = val;
++		else
++			data->gyro_odr = val;
++
++		return 0;
++
++	case IIO_CHAN_INFO_SCALE:
++		switch (chan->type) {
++		case IIO_ACCEL:
++			// 檢查合法的加速度 Full-Scale
++			switch (val) {
++			case 16:
++				fs_val = 0; break;
++			case 8:
++				fs_val = 1; break;
++			case 4:
++				fs_val = 2; break;
++			case 2:
++				fs_val = 3; break;
++			default:
++				return -EINVAL;
++			}
++			reg = ICM42607_REG_ACCEL_CONFIG0;
++			break;
++
++		case IIO_ANGL_VEL:
++			// 檢查合法的角速度 Full-Scale
++			switch (val) {
++			case 2000:
++				fs_val = 0; break;
++			case 1000:
++				fs_val = 1; break;
++			case 500:
++				fs_val = 2; break;
++			case 250:
++				fs_val = 3; break;
++			default:
++				return -EINVAL;
++			}
++			reg = ICM42607_REG_GYRO_CONFIG0;
++			break;
++
++		default:
++			return -EINVAL;
++		}
++
++		// 保留 ODR (bit3:0)，只更新 FS_SEL (bit6:5)
++		ret = regmap_update_bits(data->regmap, reg, GENMASK(6, 5), fs_val << fs_shift);
++		if (ret)
++			return ret;
++
++		if (chan->type == IIO_ACCEL)
++			data->accel_fs = fs_val;
++		else
++			data->gyro_fs = fs_val;
++
++		return 0;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++// static irqreturn_t icm42607_trigger_handler(int irq, void *p)
++// {
++// 	struct iio_poll_func *pf = p;
++// 	struct iio_dev *indio_dev = pf->indio_dev;
++// 	struct icm42607_data *data = iio_priv(indio_dev);
++// 	u8 fifo_buf[12] __aligned(4); // 保證4 bytes對齊
++// 	int ret;
++// 	unsigned int status;
++
++// 	/* Check FIFO Overflow */
++// 	ret = regmap_read(data->regmap, ICM42607_REG_INT_STATUS2, &status);
++// 	if (ret < 0)
++// 		goto out;
++
++// 	if (status & ICM42607_INT_STATUS2_FIFO_OVERFLOW_MASK) {
++// 		dev_warn(&data->client->dev, "FIFO Overflow detected\n");
++// 		icm42607_fifo_reset(data);
++// 		goto out;
++// 	}
++
++// 	ret = regmap_bulk_read(data->regmap, ICM42607_REG_FIFO_DATA, fifo_buf, sizeof(fifo_buf));
++// 	if (ret < 0)
++// 		goto out;
++
++// 	iio_push_to_buffers_with_timestamp(indio_dev, fifo_buf, pf->timestamp);
++
++// out:
++// 	iio_trigger_notify_done(indio_dev->trig);
++// 	return IRQ_HANDLED;
++// }
++
++static const struct iio_chan_spec icm42607_channels[] = {
++	ICM42607_CHANNEL(IIO_ACCEL, 0, ICM42607_REG_ACCEL_DATA_X1, IIO_MOD_X),
++	ICM42607_CHANNEL(IIO_ACCEL, 1, ICM42607_REG_ACCEL_DATA_Y1, IIO_MOD_Y),
++	ICM42607_CHANNEL(IIO_ACCEL, 2, ICM42607_REG_ACCEL_DATA_Z1, IIO_MOD_Z),
++	ICM42607_CHANNEL(IIO_ANGL_VEL, 3, ICM42607_REG_GYRO_DATA_X1, IIO_MOD_X),
++	ICM42607_CHANNEL(IIO_ANGL_VEL, 4, ICM42607_REG_GYRO_DATA_Y1, IIO_MOD_Y),
++	ICM42607_CHANNEL(IIO_ANGL_VEL, 5, ICM42607_REG_GYRO_DATA_Z1, IIO_MOD_Z),
++	{
++		.type = IIO_TEMP,
++		.channel = 0,
++		.address = ICM42607_REG_TEMP_DATA0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.scan_index = 6,
++		.scan_type = {
++			.sign = 's',
++			.realbits = 16,
++			.storagebits = 16,
++			.shift = 0,
++			.endianness = IIO_BE,
++		},
++	},
++};
++
++/* Add sysfs entry for manual FIFO flush */
++static ssize_t fifo_flush_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct iio_dev *indio_dev = dev_to_iio_dev(dev);
++	struct icm42607_data *data = iio_priv(indio_dev);
++
++	/* Ignore input content, just trigger flush */
++	icm42607_fifo_reset(data);
++	return count;
++}
++
++static DEVICE_ATTR_WO(fifo_flush);
++
++/* Add sysfs entry for self-test */
++static ssize_t self_test_store(struct device *dev,
++			 struct device_attribute *attr,
++			 const char *buf, size_t count)
++{
++	struct iio_dev *indio_dev = dev_to_iio_dev(dev);
++	struct icm42607_data *data = iio_priv(indio_dev);
++	unsigned int st_result; 
++
++	/* Trigger self-test (simplified: write/read to SELF_TEST register) */
++	regmap_write(data->regmap, ICM42607_REG_SELFTEST, 0x01); /* Example register for self-test enable */
++	msleep(100); /* Wait for self-test to complete */
++	regmap_read(data->regmap, ICM42607_REG_ST_STATUS1, &st_result); /* Example read result */
++
++	if (st_result & 0x01)
++		dev_info(dev, "Self-test PASSED\n");
++	else
++		dev_warn(dev, "Self-test FAILED\n");
++
++	return count;
++}
++
++static DEVICE_ATTR_WO(self_test);
++
++static struct attribute *icm42607_attrs[] = {
++	&dev_attr_fifo_flush.attr,
++	&dev_attr_self_test.attr,
++	NULL,
++};
++
++static const struct attribute_group icm42607_attr_group = {
++	.attrs = icm42607_attrs,
++};
++
++static const int icm42607_gyro_odr_avail[] = {1600, 800, 400, 200, 100, 50, 25, 12};
++static const int icm42607_accel_odr_avail[] = {1600, 800, 400, 200, 100, 50, 25, 12, 6, 3, 1};
++
++static const int icm42607_gyro_scale_avail[] = {2000, 1000, 500, 250};
++static const int icm42607_accel_scale_avail[] = {16, 8, 4, 2};
++
++static int icm42607_read_avail(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan,
++			       const int **vals, int *type, int *length,
++			       long mask)
++{
++	switch (mask) {
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		if (chan->type == IIO_ACCEL) {
++			*vals = icm42607_accel_odr_avail;
++			*length = ARRAY_SIZE(icm42607_accel_odr_avail);
++		} else if (chan->type == IIO_ANGL_VEL) {
++			*vals = icm42607_gyro_odr_avail;
++			*length = ARRAY_SIZE(icm42607_gyro_odr_avail);
++		} else {
++			return -EINVAL;
++		}
++		*type = IIO_VAL_INT;
++		return IIO_AVAIL_LIST;
++
++	case IIO_CHAN_INFO_SCALE:
++		if (chan->type == IIO_ACCEL) {
++			*vals = icm42607_accel_scale_avail;
++			*length = ARRAY_SIZE(icm42607_accel_scale_avail);
++		} else if (chan->type == IIO_ANGL_VEL) {
++			*vals = icm42607_gyro_scale_avail;
++			*length = ARRAY_SIZE(icm42607_gyro_scale_avail);
++		} else {
++			return -EINVAL;
++		}
++		*type = IIO_VAL_INT;
++		return IIO_AVAIL_LIST;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info icm42607_info = {
++	.read_raw = icm42607_read_raw,
++	.write_raw = icm42607_write_raw,
++	.read_avail = icm42607_read_avail,
++	.attrs = &icm42607_attr_group,
++};
++
++static bool icm42607_volatile_reg(struct device *dev, unsigned int reg)
++{
++	switch (reg) {
++	case 0x07: /* TEMP_DATA0 */
++	case 0x08: /* TEMP_DATA1 */
++	case 0x0B: case 0x0C: /* ACCEL_X */
++	case 0x0D: case 0x0E: /* ACCEL_Y */
++	case 0x0F: case 0x10: /* ACCEL_Z */
++	case 0x11: case 0x12: /* GYRO_X */
++	case 0x13: case 0x14: /* GYRO_Y */
++	case 0x15: case 0x16: /* GYRO_Z */
++	case 0x17: case 0x18: /* TMST_FSYNCH, TMST_FSYNCL */
++	case 0x3D: case 0x3E: /* FIFO_COUNTH, FIFO_COUNTL */
++	case 0x3F:             /* FIFO_DATA */
++	case 0x39: /* INT_STATUS_DRDY */
++	case 0x3A: case 0x3B: case 0x3C: /* INT_STATUS0/1/2 */
++		return true;
++	default:
++		return false;
++	}
++}
++
++static const struct regmap_config icm42607_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x7F,
++	.cache_type = REGCACHE_RBTREE,   /* 支援 regcache */
++	.volatile_reg = icm42607_volatile_reg,
++};
++
++static const struct iio_trigger_ops icm42607_trigger_ops = {
++	.set_trigger_state = NULL,
++	.validate_device = NULL,
++};
++
++static int icm42607_probe(struct i2c_client *client)
++{
++	struct iio_dev *indio_dev;
++	struct icm42607_data *data;
++	int ret;
++	u32 whoami;
++
++	/* 1. 分配 iio_dev + 私有資料 */
++	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	data->client = client;
++	i2c_set_clientdata(client, indio_dev);
++
++	/* 2. 初始化 regmap */
++	data->regmap = devm_regmap_init_i2c(client, &icm42607_regmap_config);
++	if (IS_ERR(data->regmap))
++		return PTR_ERR(data->regmap);
++
++	/* 3. WHO_AM_I 驗證 */
++	ret = regmap_read(data->regmap, ICM42607_REG_WHO_AM_I, &whoami);
++	if (ret)
++		return ret;
++
++	if (whoami != ICM42607_T_WHO_AM_I_VAL && whoami != ICM42607_P_WHO_AM_I_VAL) {
++		dev_err(&client->dev, "Invalid WHO_AM_I: 0x%02x\n", whoami);
++		return -ENODEV;
++	}
++
++	/* 4. 設定基本運作模式：Wakeup, Accel + Gyro enable */
++	ret = regmap_write(data->regmap, ICM42607_REG_PWR_MGMT0, 0x0A); // Accel + Gyro LN mode
++	if (ret)
++		return ret;
++
++	/* 5. 設定 Gyroscope ODR = 100Hz, FS = ±2000 dps */
++	ret = regmap_write(data->regmap, ICM42607_REG_GYRO_CONFIG0,
++			   (0x0 << 5) | 0x09); // FS_SEL=0 (2000dps), ODR=100Hz
++	if (ret)
++		return ret;
++
++	/* 6. 設定 Accelerometer ODR = 100Hz, FS = ±16g */
++	ret = regmap_write(data->regmap, ICM42607_REG_ACCEL_CONFIG0,
++			   (0x0 << 5) | 0x09); // FS_SEL=0 (16g), ODR=100Hz
++	if (ret)
++		return ret;
++
++	
++	data->accel_odr = 100;
++	data->accel_fs = 0;
++	data->gyro_odr = 100;
++	data->gyro_fs = 0;
++
++	/* 7. 註冊 IIO 裝置 */
++	indio_dev->name = "icm42607";
++	indio_dev->modes = INDIO_DIRECT_MODE;  // 直接讀取模式，無 buffer
++	indio_dev->info = &icm42607_info;
++	indio_dev->channels = icm42607_channels;
++	indio_dev->num_channels = ARRAY_SIZE(icm42607_channels);
++
++	/* Store IIO device pointer for PM callbacks. */
++        // D331-87
++	dev_set_drvdata(&client->dev, indio_dev);
++
++	ret = devm_iio_device_register(&client->dev, indio_dev);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++// D331-87
++static int icm42607_suspend(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct icm42607_data *data;
++	int ret;
++
++	if (!indio_dev) {
++		dev_warn(dev, "icm42607: suspend skipped, no drvdata\n");
++		return 0;
++	}
++
++	data = iio_priv(indio_dev);
++	if (!data || !data->regmap) {
++		dev_warn(dev, "icm42607: suspend skipped, invalid private data\n");
++		return 0;
++	}
++
++	ret = icm42607_set_power_state(data, false);
++	if (ret)
++		dev_warn(dev, "icm42607: failed to enter sleep state: %d\n", ret);
++
++	return ret;
++}
++// D331-87
++static int icm42607_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct icm42607_data *data;
++	int ret;
++
++	if (!indio_dev) {
++		dev_warn(dev, "icm42607: resume skipped, no drvdata\n");
++		return 0;
++	}
++
++	data = iio_priv(indio_dev);
++	if (!data || !data->regmap) {
++		dev_warn(dev, "icm42607: resume skipped, invalid private data\n");
++		return 0;
++	}
++
++	ret = icm42607_set_power_state(data, true);
++	if (ret)
++		dev_warn(dev, "icm42607: failed to enter wake state: %d\n", ret);
++
++	return ret;
++}
++
++static const struct dev_pm_ops icm42607_pm_ops = {
++	.suspend = icm42607_suspend,
++	.resume = icm42607_resume,
++};
++
++static const struct of_device_id icm42607_of_match[] = {
++	{ .compatible = "invensense,icm42607" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, icm42607_of_match);
++
++static struct i2c_driver icm42607_driver = {
++	.driver = {
++		.name = "icm42607",
++		.pm = &icm42607_pm_ops,
++		.of_match_table = icm42607_of_match,
++	},
++	.probe = icm42607_probe,
++};
++module_i2c_driver(icm42607_driver);
++
++MODULE_AUTHOR("AVerMedia Technologies, Inc.");
++MODULE_DESCRIPTION("Invensense ICM-42607 IMU driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/net/phy/aquantia/aquantia_main.c b/drivers/net/phy/aquantia/aquantia_main.c
+index 820a94e..e43904d 100644
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -30,6 +30,15 @@
+ #define PHY_ID_AQR412	0x03a1b712
+ #define PHY_ID_AQR113C	0x31c31c12
+ 
++/* Polarity inversion control bit definition */
++#define AQR_DEVAD        4
++#define AQR_TX_POL_R1    0xE410
++#define AQR_RX_POL_R1    0xE411
++#define AQR_TX_POL_R2    0xC442
++#define AQR_RX_POL_R2    0xC443
++#define AQR_TX_POL_BIT   BIT(1)
++#define AQR_RX_POL_BIT   BIT(11)
++
+ #define MDIO_AN_PAUSE                  BIT(10)
+ #define MDIO_AN_ASYM_PAUSE             BIT(11)
+ 
+@@ -558,12 +567,86 @@ static int aqr_wol_settings(struct phy_device *phydev, bool enable)
+ 	return ret;
+ }
+ 
++/* Hot-plug (cable insertion/removal) can put a brief glitch on the MDIO
++ * bus right as the ISR runs, failing an otherwise-healthy transaction.
++ * Retry a couple of times with a short backoff before treating the read
++ * as genuinely failed, so a single transient blip doesn't drop or
++ * misroute the interrupt (see aqr_handle_interrupt()).
++ */
++#define AQR_MDIO_GLITCH_RETRIES	3
++#define AQR_MDIO_GLITCH_DELAY_US_LO	100
++#define AQR_MDIO_GLITCH_DELAY_US_HI	200
++
++static int aqr_read_mmd_retry(struct phy_device *phydev, int devad, u32 regnum)
++{
++	int val;
++	int i;
++
++	for (i = 0; i < AQR_MDIO_GLITCH_RETRIES; i++) {
++		val = phy_read_mmd(phydev, devad, regnum);
++		if (val >= 0)
++			return val;
++		usleep_range(AQR_MDIO_GLITCH_DELAY_US_LO, AQR_MDIO_GLITCH_DELAY_US_HI);
++	}
++	return val;
++}
++
++/* Software equivalent of the user manually running "ip link set <if> down"
++ * then "up": when the interrupt-status reads above keep failing even after
++ * aqr_read_mmd_retry()'s retries, we can't trust ALARM1/INT_STATUS2 to tell
++ * us what happened. Rather than leaving the PHY's status latch stuck (which
++ * risks the interrupt line -- IRQ_TYPE_LEVEL_LOW on this board -- never
++ * deasserting, and genirq eventually disabling it as "nobody cared"), flush
++ * both status registers ourselves and kick the state machine so it re-reads
++ * the actual link state directly via aqr_read_status(), independent of
++ * whatever ALARM1/INT_STATUS2 said. This is a best-effort resync, not a
++ * guarantee -- a genuinely dead MDIO bus will just fail these reads too.
++ */
++static void aqr_force_resync(struct phy_device *phydev)
++{
++	/* Ignore the results -- this is purely to release any stuck latch
++	 * bit, same as the "clear pending interrupts" step in
++	 * aqr_config_intr(). A genuinely dead MDIO bus will just fail again
++	 * here too, which is fine: phy_trigger_machine() below still runs.
++	 */
++	phy_read_mmd(phydev, MDIO_MMD_C22EXT, MDIO_C22EXT_GBE_PHY_SGMII_TX_ALARM1);
++	phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_TX_VEND_INT_STATUS2);
++
++	phy_trigger_machine(phydev);
++}
++
+ static irqreturn_t aqr_handle_interrupt(struct phy_device *phydev)
+ {
+ 	int reg, ret;
+ 	int irq_status;
+ 
+-	reg = phy_read_mmd(phydev, MDIO_MMD_C22EXT, MDIO_C22EXT_GBE_PHY_SGMII_TX_ALARM1);
++	reg = aqr_read_mmd_retry(phydev, MDIO_MMD_C22EXT, MDIO_C22EXT_GBE_PHY_SGMII_TX_ALARM1);
++	if (reg < 0) {
++		/* MDIO transaction still failing after aqr_read_mmd_retry()'s
++		 * retries. Without this check, a negative errno was
++		 * reinterpreted as a register value and could spuriously
++		 * match MDIO_C22EXT_SGMII0_MAGIC_PKT_FRAME_MASK (bit 5 is
++		 * set in most negative errno two's-complement values),
++		 * routing into the WoL branch and returning IRQ_HANDLED
++		 * without ever reading/clearing MDIO_AN_TX_VEND_INT_STATUS2
++		 * below. The real link-change status then stays latched and
++		 * this PHY's edge-triggered IRQ never fires again until the
++		 * interface is re-opened (config_intr re-reads/clears it).
++		 *
++		 * Deliberately do NOT call phy_error() here: that forces
++		 * phydev->state = PHY_ERROR, which the state machine never
++		 * exits on its own (only phy_start()/ifdown-ifup recovers
++		 * it). Instead, self-heal via aqr_force_resync() below and
++		 * report IRQ_HANDLED -- reporting IRQ_NONE here would leave
++		 * this a genuinely unhandled interrupt on a level-triggered
++		 * line, and repeated IRQ_NONE returns are exactly what makes
++		 * genirq disable an IRQ as "nobody cared", which *would* then
++		 * need a manual ifdown/ifup to recover from.
++		 */
++		aqr_force_resync(phydev);
++		return IRQ_HANDLED;
++	}
++
+ 	if ((reg & MDIO_C22EXT_SGMII0_MAGIC_PKT_FRAME_MASK) ==
+ 	    MDIO_C22EXT_SGMII0_MAGIC_PKT_FRAME_MASK) {
+ 		ret = aqr_wol_settings(phydev, false);
+@@ -572,11 +655,17 @@ static irqreturn_t aqr_handle_interrupt(struct phy_device *phydev)
+ 		return IRQ_HANDLED;
+ 	}
+ 
+-	irq_status = phy_read_mmd(phydev, MDIO_MMD_AN,
+-				  MDIO_AN_TX_VEND_INT_STATUS2);
++	irq_status = aqr_read_mmd_retry(phydev, MDIO_MMD_AN, MDIO_AN_TX_VEND_INT_STATUS2);
+ 	if (irq_status < 0) {
+-		phy_error(phydev);
+-		return IRQ_NONE;
++		/* Still failing after retries. Previously this called
++		 * phy_error() (phydev->state = PHY_ERROR, stuck until a
++		 * manual ifdown/ifup), which is the exact manual workaround
++		 * this is meant to avoid. Try the same self-heal as the
++		 * ALARM1 path instead; phy_error() only helps a human notice
++		 * the problem, it doesn't fix anything the resync couldn't.
++		 */
++		aqr_force_resync(phydev);
++		return IRQ_HANDLED;
+ 	}
+ 
+ 	if (!(irq_status & MDIO_AN_TX_VEND_INT_STATUS2_MASK))
+@@ -667,7 +756,7 @@ static int aqr107_read_rate(struct phy_device *phydev)
+ static int aqr107_read_status(struct phy_device *phydev)
+ {
+ 	int val, ret;
+-	struct aqr107_priv *priv = phydev->priv;
++	//struct aqr107_priv *priv = phydev->priv;
+ 
+ 	ret = aqr_read_status(phydev);
+ 	if (ret)
+@@ -900,9 +989,27 @@ static int aqr_read_led_mode_cfg(struct phy_device *phydev)
+ 	return 0;
+ }
+ 
++static int aqr113c_apply_polarity_fixup(struct phy_device *phydev, bool rx_inv, bool tx_inv)
++{
++    int ret = 0;
++    if (tx_inv) {
++        ret |= phy_modify_mmd(phydev, AQR_DEVAD, AQR_TX_POL_R1, AQR_TX_POL_BIT, AQR_TX_POL_BIT);
++        ret |= phy_modify_mmd(phydev, AQR_DEVAD, AQR_TX_POL_R2, AQR_TX_POL_BIT, AQR_TX_POL_BIT);
++    }
++    if (rx_inv) {
++        ret |= phy_modify_mmd(phydev, AQR_DEVAD, AQR_RX_POL_R1, AQR_RX_POL_BIT, AQR_RX_POL_BIT);
++        ret |= phy_modify_mmd(phydev, AQR_DEVAD, AQR_RX_POL_R2, AQR_RX_POL_BIT, AQR_RX_POL_BIT);
++    }
++    if (!ret && (rx_inv || tx_inv))
++        phydev_info(phydev, "AQR polarity fixup applied (rx=%d, tx=%d)\n", rx_inv, tx_inv);
++    return ret ? -EIO : 0;
++}
++
+ static int aqr107_config_init(struct phy_device *phydev)
+ {
+ 	int ret, err;
++	bool rx_inv;
++	bool tx_inv;
+ 
+ 	/* Check that the PHY interface type is compatible */
+ 	if (phydev->interface != PHY_INTERFACE_MODE_SGMII &&
+@@ -928,6 +1035,14 @@ static int aqr107_config_init(struct phy_device *phydev)
+ 	if (!ret)
+ 		aqr107_chip_info(phydev);
+ 
++	/* At the end of aqr107_config_init(), after POR reset */
++	rx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,rx-pol-invert");
++	tx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,tx-pol-invert");
++	if (rx_inv || tx_inv) {
++		aqr113c_apply_polarity_fixup(phydev, rx_inv, tx_inv);
++		phy_restart_aneg(phydev);  // Let the PCS renegotiate with the new polarity
++	}
++
+ 	/* Advertize flow control */
+ 	linkmode_set_bit(ETHTOOL_LINK_MODE_Pause_BIT, phydev->supported);
+ 	linkmode_set_bit(ETHTOOL_LINK_MODE_Asym_Pause_BIT, phydev->supported);
+@@ -1000,14 +1115,67 @@ static int aqcs109_config_init(struct phy_device *phydev)
+ 	return aqr107_set_downshift(phydev, MDIO_AN_VEND_PROV_DOWNSHIFT_DFLT);
+ }
+ 
++static int aqr113c_led_fixup(struct phy_device *phydev)
++{
++	int val;
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0xC430);
++	if(val != 0xC0EF)
++	{
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, 0xC430, 0xC0EF);
++	}
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0xC431);
++	if(val != 0x80)
++	{
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, 0xC431, 0x80);
++	}
++
++	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0xC432);
++	if(val != 0xC040)
++	{
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, 0xC432, 0xC040);
++	}
++
++	return 0;
++}
++
+ static void aqr107_link_change_notify(struct phy_device *phydev)
+ {
+ 	u8 fw_major, fw_minor;
+ 	bool downshift, short_reach, afr;
+ 	int mode, val;
++	bool rx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,rx-pol-invert");
++	bool tx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,tx-pol-invert");
++	bool need_fix = false;
++	u16 v;
++
+ 
+ 	if (phydev->state != PHY_RUNNING || phydev->autoneg == AUTONEG_DISABLE)
+ 		return;
++		
++        aqr113c_led_fixup(phydev);
++        
++	if (!phydev->link || (!rx_inv && !tx_inv))
++            return;
++
++	msleep(120); // Wait for PCS/AN to converge to avoid reading old shadow pages
++
++	if (tx_inv) {
++		v = phy_read_mmd(phydev, AQR_DEVAD, AQR_TX_POL_R1); if (!(v & AQR_TX_POL_BIT)) need_fix = true;
++		v = phy_read_mmd(phydev, AQR_DEVAD, AQR_TX_POL_R2); if (!(v & AQR_TX_POL_BIT)) need_fix = true;
++	}
++	if (rx_inv) {
++		v = phy_read_mmd(phydev, AQR_DEVAD, AQR_RX_POL_R1); if (!(v & AQR_RX_POL_BIT)) need_fix = true;
++		v = phy_read_mmd(phydev, AQR_DEVAD, AQR_RX_POL_R2); if (!(v & AQR_RX_POL_BIT)) need_fix = true;
++	}
++
++	if (need_fix) {
++		aqr113c_apply_polarity_fixup(phydev, rx_inv, tx_inv);
++		msleep(100);
++		phy_restart_aneg(phydev);
++		phydev_info(phydev, "AQR polarity re-applied after link-up, AN restarted\n");
++	}
+ 
+ 	val = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_RX_LP_STAT1);
+ 	/* call failed or link partner is no Aquantia PHY */
+@@ -1098,6 +1266,8 @@ static int aqr107_suspend(struct phy_device *phydev)
+ static int aqr107_resume(struct phy_device *phydev)
+ {
+ 	struct aqr107_priv *priv = phydev->priv;
++	bool rx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,rx-pol-invert");
++	bool tx_inv = device_property_read_bool(&phydev->mdio.dev, "aquantia,tx-pol-invert");
+ 	int err;
+ 
+ 	if (priv->skip_lpm)
+@@ -1108,6 +1278,8 @@ static int aqr107_resume(struct phy_device *phydev)
+ 	if (err)
+ 		return err;
+ 
++	aqr113c_apply_polarity_fixup(phydev, rx_inv, tx_inv);
++
+ 	return aqr107_wait_processor_intensive_op(phydev);
+ }
+ 
+diff --git a/drivers/pci/quirks.c b/drivers/pci/quirks.c
+index 4be2de0..68e636a 100644
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -6183,7 +6183,7 @@ DECLARE_PCI_FIXUP_CLASS_HEADER(0x1ac1, 0x089a,
+ 			       PCI_CLASS_NOT_DEFINED, 8, apex_pci_fixup_class);
+ 
+ /*
+- * Pericom PI7C9X2G404/PI7C9X2G304/PI7C9X2G303 switch erratum E5 -
++ * Pericom PI7C9X2G608GP/PI7C9X2G404/PI7C9X2G304/PI7C9X2G303 switch erratum E5 -
+  * ACS P2P Request Redirect is not functional
+  *
+  * When ACS P2P Request Redirect is enabled and bandwidth is not balanced
+@@ -6236,6 +6236,10 @@ DECLARE_PCI_FIXUP_ENABLE(PCI_VENDOR_ID_PERICOM, 0x2303,
+ 			 pci_fixup_pericom_acs_store_forward);
+ DECLARE_PCI_FIXUP_RESUME(PCI_VENDOR_ID_PERICOM, 0x2303,
+ 			 pci_fixup_pericom_acs_store_forward);
++DECLARE_PCI_FIXUP_ENABLE(PCI_VENDOR_ID_PERICOM, 0x2608,
++			 pci_fixup_pericom_acs_store_forward);
++DECLARE_PCI_FIXUP_RESUME(PCI_VENDOR_ID_PERICOM, 0x2608,
++			 pci_fixup_pericom_acs_store_forward);
+ 
+ static void nvidia_ion_ahci_fixup(struct pci_dev *pdev)
+ {
+@@ -6476,3 +6480,35 @@ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_PERICOM, 0x2608,
+ 			quirk_pericom_mask_aer_adv_nonfatal);
+ DECLARE_PCI_FIXUP_RESUME(PCI_VENDOR_ID_PERICOM, 0x2608,
+ 			 quirk_pericom_mask_aer_adv_nonfatal);
++
++/*
++ * Intel BE200 Wi-Fi 7 (8086:272b) behind a Tegra Root Port: with No Snoop
++ * enabled in the Root Port's Device Control, the Root Port flags the BE200's
++ * Completion to an MMIO read as a Malformed TLP (the Completion carries
++ * Attr 00). DPC then takes the link down and iwlwifi reads HW_REV as
++ * 0xffffffff. CPU-originated MMIO never needs No Snoop, so clear it on the
++ * NVIDIA Root Port above a BE200 only.
++ *
++ * The header fixup runs at enumeration, before the port driver saves the
++ * Root Port's config state; the resume hook covers a BE200 hot-added later.
++ */
++static void quirk_intel_be200_rp_no_snoop(struct pci_dev *pdev)
++{
++	struct pci_dev *rp = pcie_find_root_port(pdev);
++	u16 devctl;
++
++	if (!rp || rp->vendor != PCI_VENDOR_ID_NVIDIA)
++		return;
++
++	if (pcie_capability_read_word(rp, PCI_EXP_DEVCTL, &devctl) ||
++	    !(devctl & PCI_EXP_DEVCTL_NOSNOOP_EN))
++		return;
++
++	pcie_capability_clear_word(rp, PCI_EXP_DEVCTL,
++				   PCI_EXP_DEVCTL_NOSNOOP_EN);
++	pci_info(rp, "No Snoop disabled for Intel BE200 %s\n", pci_name(pdev));
++}
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x272b,
++			 quirk_intel_be200_rp_no_snoop);
++DECLARE_PCI_FIXUP_RESUME_EARLY(PCI_VENDOR_ID_INTEL, 0x272b,
++			       quirk_intel_be200_rp_no_snoop);
+diff --git a/drivers/spi/spi-tegra114.c b/drivers/spi/spi-tegra114.c
+index 3c19db5..4409a52 100644
+--- a/drivers/spi/spi-tegra114.c
++++ b/drivers/spi/spi-tegra114.c
+@@ -879,6 +879,8 @@ static u32 tegra_spi_setup_transfer_one(struct spi_device *spi,
+ 			else
+ 				command1 &= ~SPI_CS_SW_VAL;
+ 		}
++		tspi->use_hw_based_cs = true;
++		command1 &= ~(SPI_CS_SW_HW | SPI_CS_SW_VAL);
+ 
+ 		if (!tspi->prod_list) {
+ 			if (tspi->last_used_cs != spi_get_chipselect(spi, 0)) {
+diff --git a/drivers/spi/spi-tegra210-quad.c b/drivers/spi/spi-tegra210-quad.c
+index c413c5b..75bb2a5 100644
+--- a/drivers/spi/spi-tegra210-quad.c
++++ b/drivers/spi/spi-tegra210-quad.c
+@@ -839,6 +839,7 @@ static u32 tegra_qspi_setup_transfer_one(struct spi_device *spi, struct spi_tran
+ 	u32 command1, command2, speed = t->speed_hz;
+ 	u8 bits_per_word = t->bits_per_word;
+ 	u32 tx_tap = 0, rx_tap = 0;
++	unsigned long flags;
+ 	int req_mode;
+ 
+ 	if (!has_acpi_companion(tqspi->dev) && speed != tqspi->cur_speed) {
+@@ -846,10 +847,12 @@ static u32 tegra_qspi_setup_transfer_one(struct spi_device *spi, struct spi_tran
+ 		tqspi->cur_speed = speed;
+ 	}
+ 
++	spin_lock_irqsave(&tqspi->lock, flags);
+ 	tqspi->cur_pos = 0;
+ 	tqspi->cur_rx_pos = 0;
+ 	tqspi->cur_tx_pos = 0;
+ 	tqspi->curr_xfer = t;
++	spin_unlock_irqrestore(&tqspi->lock, flags);
+ 
+ 	if (is_first_of_msg) {
+ 		tegra_qspi_mask_clear_irq(tqspi);
+@@ -1159,6 +1162,7 @@ static int tegra_qspi_combined_seq_xfer(struct tegra_qspi *tqspi,
+ 	u32 address_value = 0;
+ 	u32 cmd_config = 0, addr_config = 0;
+ 	u8 cmd_value = 0, val = 0;
++	unsigned long flags;
+ 
+ 	/* Enable Combined sequence mode */
+ 	val = tegra_qspi_readl(tqspi, QSPI_GLOBAL_CONFIG);
+@@ -1262,13 +1266,17 @@ static int tegra_qspi_combined_seq_xfer(struct tegra_qspi *tqspi,
+ 			tegra_qspi_transfer_end(spi);
+ 			spi_transfer_delay_exec(xfer);
+ 		}
++		spin_lock_irqsave(&tqspi->lock, flags);
+ 		tqspi->curr_xfer = NULL;
++		spin_unlock_irqrestore(&tqspi->lock, flags);
+ 		transfer_phase++;
+ 	}
+ 	ret = 0;
+ 
+ exit:
++	spin_lock_irqsave(&tqspi->lock, flags);
+ 	tqspi->curr_xfer = NULL;
++	spin_unlock_irqrestore(&tqspi->lock, flags);
+ 	msg->status = ret;
+ 
+ 	return ret;
+@@ -1281,6 +1289,7 @@ static int tegra_qspi_non_combined_seq_xfer(struct tegra_qspi *tqspi,
+ 	struct spi_transfer *transfer;
+ 	bool is_first_msg = true;
+ 	int ret = 0, val = 0;
++	unsigned long flags;
+ 
+ 	msg->status = 0;
+ 	msg->actual_length = 0;
+@@ -1361,7 +1370,9 @@ static int tegra_qspi_non_combined_seq_xfer(struct tegra_qspi *tqspi,
+ 		msg->actual_length += xfer->len + dummy_bytes;
+ 
+ complete_xfer:
++		spin_lock_irqsave(&tqspi->lock, flags);
+ 		tqspi->curr_xfer = NULL;
++		spin_unlock_irqrestore(&tqspi->lock, flags);
+ 
+ 		if (ret < 0) {
+ 			tegra_qspi_transfer_end(spi);
+@@ -1441,10 +1452,16 @@ static int tegra_qspi_transfer_one_message(struct spi_controller *host,
+ 
+ static irqreturn_t handle_cpu_based_xfer(struct tegra_qspi *tqspi)
+ {
+-	struct spi_transfer *t = tqspi->curr_xfer;
++	struct spi_transfer *t;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&tqspi->lock, flags);
++	t = tqspi->curr_xfer;
++
++	if (!t) {
++		spin_unlock_irqrestore(&tqspi->lock, flags);
++		return IRQ_HANDLED;
++	}
+ 
+ 	if (tqspi->tx_status ||  tqspi->rx_status) {
+ 		tegra_qspi_handle_error(tqspi);
+@@ -1475,7 +1492,7 @@ exit:
+ 
+ static irqreturn_t handle_dma_based_xfer(struct tegra_qspi *tqspi)
+ {
+-	struct spi_transfer *t = tqspi->curr_xfer;
++	struct spi_transfer *t;
+ 	unsigned int total_fifo_words;
+ 	unsigned long flags;
+ 	long wait_status;
+@@ -1514,6 +1531,12 @@ static irqreturn_t handle_dma_based_xfer(struct tegra_qspi *tqspi)
+ 	}
+ 
+ 	spin_lock_irqsave(&tqspi->lock, flags);
++	t = tqspi->curr_xfer;
++
++	if (!t) {
++		spin_unlock_irqrestore(&tqspi->lock, flags);
++		return IRQ_HANDLED;
++	}
+ 
+ 	if (num_errors) {
+ 		tegra_qspi_dma_unmap_xfer(tqspi, t);
+@@ -1553,15 +1576,27 @@ exit:
+ static irqreturn_t tegra_qspi_isr_thread(int irq, void *context_data)
+ {
+ 	struct tegra_qspi *tqspi = context_data;
++	unsigned long flags;
++	u32 status;
+ 
++	status = tegra_qspi_readl(tqspi, QSPI_TRANS_STATUS);
++
++	spin_lock_irqsave(&tqspi->lock, flags);
+ 	/*
+ 	 * Occasionally the IRQ thread takes a long time to wake up (usually
+ 	 * when the CPU that it's running on is excessively busy) and we have
+ 	 * already reached the timeout before and cleaned up the timed out
+ 	 * transfer. Avoid any processing in that case and bail out early.
++	 * If QSPI_RDY is set the interrupt did come from this controller and
++	 * was already handled by the timeout path, so report it as handled
++	 * to keep the IRQ core from disabling the line as spurious.
+ 	 */
+-	if (!tqspi->curr_xfer)
+-		return IRQ_NONE;
++	if (!tqspi->curr_xfer) {
++		spin_unlock_irqrestore(&tqspi->lock, flags);
++		if (!(status & QSPI_RDY))
++			return IRQ_NONE;
++		return IRQ_HANDLED;
++	}
+ 
+ 	tqspi->status_reg = tegra_qspi_readl(tqspi, QSPI_FIFO_STATUS);
+ 
+@@ -1572,6 +1607,7 @@ static irqreturn_t tegra_qspi_isr_thread(int irq, void *context_data)
+ 		tqspi->rx_status = tqspi->status_reg & (QSPI_RX_FIFO_OVF | QSPI_RX_FIFO_UNF);
+ 
+ 	tegra_qspi_mask_clear_irq(tqspi);
++	spin_unlock_irqrestore(&tqspi->lock, flags);
+ 
+ 	if (!tqspi->is_curr_dma_xfer)
+ 		return handle_cpu_based_xfer(tqspi);
+diff --git a/drivers/usb/host/xhci-tegra.c b/drivers/usb/host/xhci-tegra.c
+index 8babe0d..87ad12a 100644
+--- a/drivers/usb/host/xhci-tegra.c
++++ b/drivers/usb/host/xhci-tegra.c
+@@ -2,7 +2,7 @@
+ /*
+  * NVIDIA Tegra xHCI host controller driver
+  *
+- * SPDX-FileCopyrightText: Copyright (c) 2014-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2014-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  * Copyright (C) 2014 Google, Inc.
+  */
+ 
+@@ -277,6 +277,7 @@ struct tegra_xusb_soc {
+ 	bool lpm_support;
+ 	bool skip_mbox_config;
+ 	bool otg_reset_sspi;
++	bool otg_set_port_power;
+ 	bool is_xhci_vf;
+ 	u8 vf_id;
+ 
+@@ -1960,16 +1961,16 @@ static void tegra_xhci_id_work(struct work_struct *work)
+ 						id_work);
+ 	struct xhci_hcd *xhci = hcd_to_xhci(tegra->hcd);
+ 	struct tegra_xusb_mbox_msg msg;
+-	struct phy *phy = tegra_xusb_get_phy(tegra, "usb2",
+-						    tegra->otg_usb2_port);
++	struct phy *phy = tegra_xusb_get_phy(tegra, "usb2", tegra->otg_usb2_port);
++	bool host_mode = tegra->host_mode;
+ 	u32 status;
+ 	int ret;
+ 
+-	dev_dbg(tegra->dev, "host mode %s\n", tegra->host_mode ? "on" : "off");
++	dev_dbg(tegra->dev, "host mode %s\n", host_mode ? "on" : "off");
+ 
+ 	mutex_lock(&tegra->lock);
+ 
+-	if (tegra->host_mode)
++	if (host_mode)
+ 		phy_set_mode_ext(phy, PHY_MODE_USB_OTG, USB_ROLE_HOST);
+ 	else
+ 		phy_set_mode_ext(phy, PHY_MODE_USB_OTG, USB_ROLE_NONE);
+@@ -1980,43 +1981,46 @@ static void tegra_xhci_id_work(struct work_struct *work)
+ 								    tegra->otg_usb2_port);
+ 
+ 	pm_runtime_get_sync(tegra->dev);
+-	if (tegra->host_mode) {
+-		/* switch to host mode */
+-		if (tegra->otg_usb3_port >= 0) {
+-			if (tegra->soc->otg_reset_sspi) {
+-				/* set PP=0 */
+-				tegra_xhci_hc_driver.hub_control(
+-					xhci->shared_hcd, GetPortStatus,
+-					0, tegra->otg_usb3_port+1,
+-					(char *) &status, sizeof(status));
+-				if (status & USB_SS_PORT_STAT_POWER)
+-					tegra_xhci_set_port_power(tegra, false,
+-								  false);
+-
+-				/* reset OTG port SSPI */
+-				msg.cmd = MBOX_CMD_RESET_SSPI;
+-				msg.data = tegra->otg_usb3_port+1;
+-
+-				ret = tegra_xusb_mbox_send(tegra, &msg);
+-				if (ret < 0) {
+-					dev_info(tegra->dev,
+-						"failed to RESET_SSPI %d\n",
+-						ret);
++	if (tegra->soc->otg_set_port_power) {
++		if (host_mode) {
++			if (tegra->otg_usb3_port >= 0) {
++				if (tegra->soc->otg_reset_sspi) {
++					/* Set SS PP=0 before SSPI reset */
++					tegra_xhci_hc_driver.hub_control(
++						xhci->shared_hcd, GetPortStatus,
++						0, tegra->otg_usb3_port + 1,
++						(char *)&status, sizeof(status));
++					if (status & USB_SS_PORT_STAT_POWER)
++						tegra_xhci_set_port_power(tegra, false,
++									false);
++
++					/* reset OTG port SSPI */
++					msg.cmd = MBOX_CMD_RESET_SSPI;
++					msg.data = tegra->otg_usb3_port + 1;
++					ret = tegra_xusb_mbox_send(tegra, &msg);
++					if (ret < 0) {
++						dev_info(tegra->dev,
++							"failed to RESET_SSPI %d\n",
++							ret);
++					}
+ 				}
++
++				tegra_xhci_set_port_power(tegra, false, true);
+ 			}
+ 
+-			tegra_xhci_set_port_power(tegra, false, true);
++			tegra_xhci_set_port_power(tegra, true, true);
++
++		} else {
++			if (tegra->otg_usb3_port >= 0)
++				tegra_xhci_set_port_power(tegra, false, false);
++
++			tegra_xhci_set_port_power(tegra, true, false);
+ 		}
++	}
+ 
+-		tegra_xhci_set_port_power(tegra, true, true);
++	if (host_mode)
+ 		pm_runtime_mark_last_busy(tegra->dev);
+ 
+-	} else {
+-		if (tegra->otg_usb3_port >= 0)
+-			tegra_xhci_set_port_power(tegra, false, false);
+-
+-		tegra_xhci_set_port_power(tegra, true, false);
+-	}
+ 	pm_runtime_put_autosuspend(tegra->dev);
+ }
+ 
+@@ -3285,6 +3289,7 @@ static const struct tegra_xusb_soc tegra124_soc = {
+ 	.scale_ss_clock = true,
+ 	.has_ipfs = true,
+ 	.otg_reset_sspi = false,
++	.otg_set_port_power = true,
+ 	.ops = &tegra124_ops,
+ 	.mbox = {
+ 		.cmd = 0xe4,
+@@ -3324,6 +3329,7 @@ static const struct tegra_xusb_soc tegra210_soc = {
+ 	.scale_ss_clock = false,
+ 	.has_ipfs = true,
+ 	.otg_reset_sspi = true,
++	.otg_set_port_power = true,
+ 	.ops = &tegra124_ops,
+ 	.mbox = {
+ 		.cmd = 0xe4,
+@@ -3368,6 +3374,7 @@ static const struct tegra_xusb_soc tegra186_soc = {
+ 	.scale_ss_clock = false,
+ 	.has_ipfs = false,
+ 	.otg_reset_sspi = false,
++	.otg_set_port_power = true,
+ 	.ops = &tegra124_ops,
+ 	.mbox = {
+ 		.cmd = 0xe4,
+@@ -3402,6 +3409,7 @@ static const struct tegra_xusb_soc tegra194_soc = {
+ 	.scale_ss_clock = false,
+ 	.has_ipfs = false,
+ 	.otg_reset_sspi = false,
++	.otg_set_port_power = false,
+ 	.ops = &tegra124_ops,
+ 	.mbox = {
+ 		.cmd = 0x68,
+@@ -3436,6 +3444,7 @@ static const struct tegra_xusb_soc tegra234_soc = {
+ 	.scale_ss_clock = false,
+ 	.has_ipfs = false,
+ 	.otg_reset_sspi = false,
++	.otg_set_port_power = false,
+ 	.ops = &tegra234_ops,
+ 	.mbox = {
+ 		.cmd = XUSB_BAR2_ARU_MBOX_CMD,
+@@ -3547,6 +3556,7 @@ static const struct tegra_xusb_soc tegra264_soc = {
+ 	.scale_ss_clock = false,
+ 	.has_ipfs = false,
+ 	.otg_reset_sspi = false,
++	.otg_set_port_power = false,
+ 	.ops = &tegra234_ops,
+ 	.mbox = {
+ 		.cmd = XUSB_BAR2_ARU_MBOX_CMD,
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 2f80c27..e5a6ca6 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -46,6 +46,8 @@ menuconfig TYPEC
+ 
+ if TYPEC
+ 
++source "drivers/usb/typec/pi5usbotg/Kconfig"
++
+ source "drivers/usb/typec/tcpm/Kconfig"
+ 
+ source "drivers/usb/typec/ucsi/Kconfig"
+diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
+index 7a368fe..24594e6 100644
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -3,6 +3,7 @@ obj-$(CONFIG_TYPEC)		+= typec.o
+ typec-y				:= class.o mux.o bus.o pd.o retimer.o
+ typec-$(CONFIG_ACPI)		+= port-mapper.o
+ obj-$(CONFIG_TYPEC)		+= altmodes/
++obj-$(CONFIG_TYPEC_PI5USB31213A)	+= pi5usbotg/
+ obj-$(CONFIG_TYPEC_TCPM)	+= tcpm/
+ obj-$(CONFIG_TYPEC_UCSI)	+= ucsi/
+ obj-$(CONFIG_TYPEC_TPS6598X)	+= tipd/
+diff --git a/drivers/usb/typec/pi5usbotg/Kconfig b/drivers/usb/typec/pi5usbotg/Kconfig
+new file mode 100644
+index 0000000..7f37a34
+--- /dev/null
++++ b/drivers/usb/typec/pi5usbotg/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0
++
++config TYPEC_PI5USB31213A
++	tristate "PI5USB31213A Type-C controller driver"
++	depends on I2C
++	depends on USB_ROLE_SWITCH
++	help
++	  Say Y or M here if your system has STMicroelectronics PI5USB31213A
++	  Type-C port controller.
++
++	  If you choose to build this driver as a dynamically linked module, the
++	  module will be called pi5usb31213a.ko.
+diff --git a/drivers/usb/typec/pi5usbotg/Makefile b/drivers/usb/typec/pi5usbotg/Makefile
+new file mode 100644
+index 0000000..9a48994
+--- /dev/null
++++ b/drivers/usb/typec/pi5usbotg/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_TYPEC_PI5USB31213A)	+= pi5usb31213a.o
+diff --git a/drivers/usb/typec/pi5usbotg/pi5usb31213a.c b/drivers/usb/typec/pi5usbotg/pi5usb31213a.c
+new file mode 100644
+index 0000000..eec1c05
+--- /dev/null
++++ b/drivers/usb/typec/pi5usbotg/pi5usb31213a.c
+@@ -0,0 +1,1994 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2021, LGE Inc. All rights reserved.
++ * Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, AVerMedia Technologies, Inc. All rights reserved.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/gpio.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/of_device.h>
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/power_supply.h>
++#include <linux/irq.h>
++#include <linux/delay.h>
++#include <linux/pm_wakeup.h>
++
++#include <linux/workqueue.h>
++#include <linux/usb/role.h>
++
++//#define PI5USB_DEBUG
++
++#undef  __CONST_FFS
++#define __CONST_FFS(_x) \
++	((_x) & 0x0F ? ((_x) & 0x03 ? ((_x) & 0x01 ? 0 : 1) :\
++					((_x) & 0x04 ? 2 : 3)) :\
++			((_x) & 0x30 ? ((_x) & 0x10 ? 4 : 5) :\
++					((_x) & 0x40 ? 6 : 7)))
++#undef  FFS
++#define FFS(_x) \
++	((_x) ? __CONST_FFS(_x) : 0)
++#undef  BITS
++#define BITS(_end, _start) \
++	((BIT(_end) - BIT(_start)) + BIT(_end))
++#undef  __BITS_GET
++#define __BITS_GET(_byte, _mask, _shift) \
++	(((_byte) & (_mask)) >> (_shift))
++#undef  BITS_GET
++#define BITS_GET(_byte, _bit) \
++	__BITS_GET(_byte, _bit, FFS(_bit))
++#undef  __BITS_SET
++#define __BITS_SET(_byte, _mask, _shift, _val) \
++	(((_byte) & ~(_mask)) | (((_val) << (_shift)) & (_mask)))
++#undef  BITS_SET
++#define BITS_SET(_byte, _bit, _val) \
++	__BITS_SET(_byte, _bit, FFS(_bit), _val)
++#undef  BITS_MATCH
++#define BITS_MATCH(_byte, _bit) \
++	(((_byte) & (_bit)) == (_bit))
++#define IS_ERR_VALUE_PI5USB(x) unlikely((unsigned long)(x) >= (unsigned long)-MAX_ERRNO)
++/* Register Map */
++#define PI5USB_REG_DEVICEID            0x01
++#define PI5USB_REG_MODES               0x02
++#define PI5USB_REG_CONTROL             0x03
++#define PI5USB_REG_MANUAL              0x04
++#define PI5USB_REG_RESET               0x05
++#define PI5USB_REG_MASK                0x10
++#define PI5USB_REG_STATUS              0x11
++#define PI5USB_REG_TYPE                0x12
++#define PI5USB_REG_INT                 0x13
++/* Register Vaules */
++#define PI5USB_DRP_ACC                 BIT(5)
++#define PI5USB_DRP                     BIT(4)
++#define PI5USB_SNK_ACC                 BIT(3)
++#define PI5USB_SNK                     BIT(2)
++#define PI5USB_SRC_ACC                 BIT(1)
++#define PI5USB_SRC                     BIT(0)
++#define PI5USB_TGL_35MS                0
++#define PI5USB_TGL_30MS                1
++#define PI5USB_TGL_25MS                2
++#define PI5USB_TGL_20MS                3
++#define PI5USB_HOST_0MA                0
++#define PI5USB_HOST_DEFAULT            1
++#define PI5USB_HOST_1500MA             2
++#define PI5USB_HOST_3000MA             3
++#define PI5USB_INT_ENABLE              0x00
++#define PI5USB_INT_DISABLE             0x01
++#define PI5USB_UNATT_SNK               BIT(3)
++#define PI5USB_UNATT_SRC               BIT(2)
++#define PI5USB_DISABLED                BIT(1)
++#define PI5USB_ERR_REC                 BIT(0)
++#define PI5USB_DISABLED_CLEAR          0x00
++#define PI5USB_SW_RESET                BIT(0)
++#define PI5USB_M_ACC_CH                BIT(3)
++#define PI5USB_M_BCLVL                 BIT(2)
++#define PI5USB_M_DETACH                BIT(1)
++#define PI5USB_M_ATTACH                BIT(0)
++#define PI5USB_FAULT_CC                0x30
++#define PI5USB_CC2                     0x20
++#define PI5USB_CC1                     0x10
++#define PI5USB_NO_CONN                 0x00
++#define PI5USB_VBUS_OK                 0x08
++#define PI5USB_SNK_0MA                 0x00
++#define PI5USB_SNK_DEFAULT             0x02
++#define PI5USB_SNK_1500MA              0x04
++#define PI5USB_SNK_3000MA              0x06
++#define PI5USB_ATTACH                  0x01
++#define PI5USB_TYPE_SNK                BIT(4)
++#define PI5USB_TYPE_SRC                BIT(3)
++#define PI5USB_TYPE_PWR_ACC            BIT(2)
++#define PI5USB_TYPE_DBG_ACC            BIT(1)
++#define PI5USB_TYPE_AUD_ACC            BIT(0)
++#define PI5USB_TYPE_PWR_DBG_ACC       (PI5USB_TYPE_PWR_ACC|\
++					PI5USB_TYPE_DBG_ACC)
++#define PI5USB_TYPE_PWR_AUD_ACC       (PI5USB_TYPE_PWR_ACC|\
++					PI5USB_TYPE_AUD_ACC)
++#define PI5USB_TYPE_INVALID            0x00
++#define PI5USB_INT_ACC_CH              BIT(3)
++#define PI5USB_INT_BCLVL               BIT(2)
++#define PI5USB_INT_DETACH              BIT(1)
++#define PI5USB_INT_ATTACH              BIT(0)
++#define PI5USB_REV10                   0x10
++#define PI5USB_REV11                   0x11
++#define PI5USB_REV12                   0x12
++/* Mask */
++#define PI5USB_TGL_MASK                0x30
++#define PI5USB_HOST_CUR_MASK           0x06
++#define PI5USB_INT_MASK                0x01
++#define PI5USB_BCLVL_MASK              0x06
++#define PI5USB_TYPE_MASK               0x1F
++#define PI5USB_MODE_MASK               0x3F
++#define PI5USB_INT_STS_MASK            0x0F
++#define PI5USB_MAX_TRY_COUNT           10
++/* PI5USB STATES */
++#define PI5USB_STATE_DISABLED             0x00
++#define PI5USB_STATE_ERROR_RECOVERY       0x01
++#define PI5USB_STATE_UNATTACHED_SNK       0x02
++#define PI5USB_STATE_UNATTACHED_SRC       0x03
++#define PI5USB_STATE_ATTACHWAIT_SNK       0x04
++#define PI5USB_STATE_ATTACHWAIT_SRC       0x05
++#define PI5USB_STATE_ATTACHED_SNK         0x06
++#define PI5USB_STATE_ATTACHED_SRC         0x07
++#define PI5USB_STATE_AUDIO_ACCESSORY      0x08
++#define PI5USB_STATE_DEBUG_ACCESSORY      0x09
++#define PI5USB_STATE_TRY_SNK              0x0A
++#define PI5USB_STATE_TRYWAIT_SRC          0x0B
++#define PI5USB_STATE_TRY_SRC              0x0C
++#define PI5USB_STATE_TRYWAIT_SNK          0x0D
++/* wake lock timeout in ms */
++#define PI5USB_WAKE_LOCK_TIMEOUT       1000
++#define ROLE_SWITCH_TIMEOUT     1500
++#define PI5USB_TRY_TIMEOUT		600
++#define PI5USB_CC_DEBOUNCE_TIMEOUT 200
++
++static unsigned char pi5usb_read_buf[4] = {0x00, 0x00, 0x00, 0x00};
++static unsigned char pi5usb_write_buf[2] = {0x46, 0x00};
++
++#define PI5USB_OTG_REV01 0x08
++#define PI5USB_OTG_REG_DEVICEID   0x01
++#define PI5USB_OTG_REG_CONTROL    0x02
++#define PI5USB_OTG_REG_INT        0x03
++
++#define PI5USB_OTG_MODE_MASK     (BIT(2) | BIT(1))        
++//#define PI5USB_DRP_ACC                 BIT(5)
++#define PI5USB_OTG_DRP           0x04
++//#define PI5USB_SNK_ACC                 BIT(3)
++#define PI5USB_OTG_SNK           0x00
++//#define PI5USB_SRC_ACC                 BIT(1)
++#define PI5USB_OTG_SRC           0x01
++
++#define PI5USB_OTG_INT_STS_MASK  0x03
++#define PI5USB_OTG_INT_DETACH              BIT(1)
++#define PI5USB_OTG_INT_ATTACH              BIT(0)
++
++struct pi5usb_data {
++	u32 init_mode;
++	u32 dfp_power;
++	u32 dttime;
++	bool try_snk_emulation;
++	u32 ttry_timeout;
++	u32 ccdebounce_timeout;
++};
++
++struct pi5usb_chip {
++	struct i2c_client *client;
++	struct pi5usb_data *pdata;
++	struct workqueue_struct  *cc_wq;
++	int ufp_power;
++	u8 mode;
++	u8 dev_id;
++	u8 type;
++	u8 state;
++	u8 orient;
++	u8 bc_lvl;
++	u8 dfp_power;
++	u8 dttime;
++	bool triedsnk;
++	int try_attcnt;
++	struct work_struct dwork;
++	#if 1
++	struct delayed_work twork;
++	#endif
++	struct wakeup_source *wlock;
++	struct mutex mlock;
++
++	struct usb_role_switch *role_sw;
++};
++
++#define STR(s)    #s
++#define STRV(s)   STR(s)
++#define _DECLARE_MODE_SWITCH_ FALSE
++#define _DECLARE_CHIP_RESET_ FALSE
++
++static void pi5usb_detach(struct pi5usb_chip *chip);
++
++#if (_DECLARE_MODE_SWITCH_ == TRUE)
++DECLARE_WAIT_QUEUE_HEAD(mode_switch);
++
++static void pi5usb_update_state(struct pi5usb_chip *chip, u8 state)
++{
++	if (chip && state < PI5USB_STATE_TRY_SRC) {
++		chip->state = state;
++		dev_info(&chip->client->dev, "[avermedia][%s][%d] %x\n", __func__, __LINE__, state);
++		wake_up_interruptible(&mode_switch);
++	}
++}
++#endif
++static int pi5usb_write_masked_byte(struct i2c_client *client,
++					u8 addr, u8 mask, u8 val)
++{
++	int rc;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!mask) 
++	{
++		/* no actual access */
++		#ifdef PI5USB_DEBUG
++		printk("[avermedia][%s][%d] : mask is zero.\n", __func__, __LINE__);
++		#endif
++		rc = -EINVAL;
++		goto out;
++	}
++
++	rc = i2c_smbus_read_byte_data(client, addr);
++	if (!IS_ERR_VALUE_PI5USB(rc)) 
++	{
++		rc = i2c_smbus_write_byte_data(client,
++			addr, BITS_SET((u8)rc, mask, val));
++		if (IS_ERR_VALUE_PI5USB(rc))
++		{
++			pr_err("[avermedia][%s][%d] : write iic failed.\n", __func__, __LINE__);
++		}
++	} 
++	else 
++	{
++		pr_err("[avermedia][%s][%d] : read iic failed.\n", __func__, __LINE__);
++		return rc;
++	}
++out:
++	return rc;
++}
++
++static int pi5usb_read_internal_regs(struct i2c_client *client)
++{
++	struct device *cdev = &client->dev;
++	int ret = 0;
++	int length =4;
++	//int i;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	ret = i2c_smbus_read_i2c_block_data(client, 0x01,
++					    length, pi5usb_read_buf);
++	if (ret < 0) 
++	{
++		dev_err(cdev, "[avermedia][%s][%d] failed to read \n", __func__, __LINE__);
++		goto done;
++	}
++	
++	if (ret != 4) 
++	{
++		dev_info(cdev, "[avermedia][%s][%d] only read %d/%d bytes", __func__, __LINE__, 
++			    ret, length);
++		ret = -EIO;
++	}
++    #ifdef PI5USB_DEBUG
++    dev_info(cdev, "[avermedia][%s][%d] Register values read: ", __func__, __LINE__);
++    printk("[avermedia][%s][%d] otg 0x%02x 0x%02x 0x%02x 0x%02x ", __func__, __LINE__, 
++        pi5usb_read_buf[0],pi5usb_read_buf[1],pi5usb_read_buf[2] \
++        ,pi5usb_read_buf[3]);
++    #endif    
++done:
++	return ret;	
++}
++
++static int pi5usb_read_device_id(struct i2c_client *client)
++{
++    struct device *cdev = &client->dev;
++	int rc = 0;
++	int ret = 0;
++
++	ret = i2c_smbus_read_i2c_block_data(client, 0x01,
++					    4, pi5usb_read_buf);
++	if (ret < 0)
++		dev_info(cdev, "[avermedia][%s][%d] cannot block write ,ret=%d", __func__, __LINE__, ret);	
++		
++    rc = pi5usb_read_buf[PI5USB_OTG_REG_DEVICEID-1];
++    #ifdef PI5USB_DEBUG
++	dev_info(cdev, "[avermedia][%s][%d] device id: 0x%02x\n", __func__, __LINE__, rc);
++	#endif
++	return rc;
++}
++
++static int pi5usb_initial(struct i2c_client *client)
++{
++    struct device *cdev = &client->dev;
++	//int rc = 0;
++	int length =2;
++	int ret = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++    pi5usb_write_buf[1] = 0x41;
++	ret = i2c_smbus_write_i2c_block_data(client, 0x01,
++					    length, pi5usb_write_buf);
++	if (ret < 0)
++		dev_info(cdev, "[avermedia][%s][%d] cannot block write ,ret=%d", __func__, __LINE__, ret);	
++		
++	msleep(30);				    
++	pi5usb_write_buf[1] = 0x46;	
++	ret = i2c_smbus_write_i2c_block_data(client, 0x01,
++					    length, pi5usb_write_buf);
++	if (ret < 0)
++		dev_info(cdev, "[avermedia][%s][%d] cannot block write ,ret=%d", __func__, __LINE__, ret);
++				    
++	return ret;
++}
++#if 0
++static int pi5usb_read_device_irq(struct i2c_client *client)
++{
++    struct device *cdev = &client->dev;
++	int rc = 0;
++	int length =4;
++	int ret = 0;
++
++	ret = i2c_smbus_read_i2c_block_data(client, 0x01,
++					    length, pi5usb_read_buf);
++	if (ret != 4) {
++		dev_info(cdev, "only read %d/%d bytes",
++			    ret, length);
++		ret = -EIO;
++		return ret;
++	}				    
++    rc = pi5usb_read_buf[PI5USB_OTG_REG_INT-1];
++	dev_info(cdev, "INT STA: 0x%02x\n", rc);
++	//rc &= 0x03;
++	return rc;
++}
++#endif
++#if (_DECLARE_CHIP_RESET_ == TRUE)
++static int pi5usb_get_current_setting(struct pi5usb_chip *chip)
++{
++	#if 0
++	struct device *cdev = &chip->client->dev;
++	int rc;
++	u16 control_now;
++	/* read mode & control register */
++	rc = i2c_smbus_read_word_data(chip->client, PI5USB_REG_MODES);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to read mode\n", __func__, __LINE__);
++		return rc;
++	}
++	chip->mode = rc & PI5USB_MODE_MASK;
++	control_now = (rc >> 8) & 0xFF;
++	chip->dfp_power = BITS_GET(control_now, PI5USB_HOST_CUR_MASK);
++	chip->dttime = BITS_GET(control_now, PI5USB_TGL_MASK);
++	#endif
++	return 0;
++}
++#endif
++/*
++ * spec lets transitioning to below states from any state
++ *  PI5USB_STATE_DISABLED
++ *  PI5USB_STATE_ERROR_RECOVERY
++ *  PI5USB_STATE_UNATTACHED_SNK
++ *  PI5USB_STATE_UNATTACHED_SRC
++ */
++static int pi5usb_set_chip_state(struct pi5usb_chip *chip, u8 state)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (state > PI5USB_STATE_UNATTACHED_SRC)
++		return -EINVAL;
++
++	rc = i2c_smbus_write_byte_data(chip->client, PI5USB_REG_MANUAL,
++				state == PI5USB_STATE_DISABLED ? PI5USB_DISABLED :
++				state == PI5USB_STATE_ERROR_RECOVERY ? PI5USB_ERR_REC :
++				state == PI5USB_STATE_UNATTACHED_SNK ? PI5USB_UNATT_SNK :
++				PI5USB_UNATT_SRC);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "[avermedia][%s][%d] failed to write manual(%d)\n", __func__, __LINE__, rc);
++	return rc;
++}
++
++static int pi5usb_set_mode(struct pi5usb_chip *chip, u8 mode)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (mode > PI5USB_DRP_ACC) {
++		dev_err(cdev, "[avermedia][%s][%d] mode(%d) is unavailable\n", __func__, __LINE__, mode);
++		return -EINVAL;
++	}
++	if (mode != chip->mode) {
++		rc = i2c_smbus_write_byte_data(chip->client,
++				PI5USB_REG_MODES, mode);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			dev_err(cdev, "[avermedia][%s][%d] failed to write mode\n", __func__, __LINE__);
++			return rc;
++		}
++		chip->mode = mode;
++	}
++	dev_info(cdev, "[avermedia][%s][%d] mode (%d)(%d)\n", __func__, __LINE__, chip->mode, mode);
++	return rc;
++}
++
++/* Set output current indicator */
++static int pi5usb_set_dfp_power(struct pi5usb_chip *chip, u8 hcurrent)
++{
++	//struct device *cdev = &chip->client->dev;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	#if 1
++	return rc;
++	#else
++
++	if (hcurrent > PI5USB_HOST_3000MA) {
++		dev_err(cdev, "hcurrent(%d) is unavailable\n", hcurrent);
++		return -EINVAL;
++	}
++	if (hcurrent == chip->dfp_power) {
++		dev_err(cdev, "hcurrent(%d) is not updated\n", hcurrent);
++		return rc;
++	}
++	rc = pi5usb_write_masked_byte(chip->client,
++					PI5USB_REG_CONTROL,
++					PI5USB_HOST_CUR_MASK,
++					hcurrent);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "failed to write current(%d)\n", rc);
++		return rc;
++	}
++	chip->dfp_power = hcurrent;
++	dev_info(cdev, "[avermedia][%s][%d] host current(%d)\n", __func__, __LINE__, hcurrent);
++
++	return rc;
++	#endif
++}
++
++/*
++ * When 3A capable DRP device is connected without VBUS,
++ * DRP always detect it as SINK device erroneously.
++ * Since USB Type-C specification 1.0 and 1.1 doesn't
++ * consider this corner case, apply workaround for this case.
++ * Set host mode current to 1.5A initially, and then change
++ * it to default USB current right after detection SINK port.
++ */
++static int pi5usb_init_force_dfp_power(struct pi5usb_chip *chip)
++{
++	//struct device *cdev = &chip->client->dev;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++    #if 1
++    return rc;
++    #else
++	rc = pi5usb_write_masked_byte(chip->client,
++					PI5USB_REG_CONTROL,
++					PI5USB_HOST_CUR_MASK,
++					PI5USB_HOST_1500MA);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "failed to write current\n");
++		return rc;
++	}
++	chip->dfp_power = PI5USB_HOST_1500MA;
++	return rc;
++	#endif
++}
++
++static int pi5usb_set_toggle_time(struct pi5usb_chip *chip, u8 toggle_time)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (toggle_time > PI5USB_TGL_20MS) {
++		dev_err(cdev, "[avermedia][%s][%d] toggle_time(%d) is unavailable\n", __func__, __LINE__, toggle_time);
++		return -EINVAL;
++	}
++	if (toggle_time == chip->dttime) {
++		dev_err(cdev, "[avermedia][%s][%d] toggle_time(%d) is not updated\n", __func__, __LINE__, toggle_time);
++		return rc;
++	}
++	rc = pi5usb_write_masked_byte(chip->client,
++					PI5USB_REG_CONTROL,
++					PI5USB_TGL_MASK,
++					toggle_time);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d] failed to write toggle time\n", __func__, __LINE__);
++		return rc;
++	}
++	chip->dttime = toggle_time;
++	return rc;
++}
++#if (_DECLARE_CHIP_RESET_ == TRUE)
++static int pi5usb_init_reg(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++
++	/* change current */
++	rc = pi5usb_init_force_dfp_power(chip);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "[avermedia][%s][%d]  failed to force dfp power\n", __func__, __LINE__);
++
++	/* change toggle time */
++	rc = pi5usb_set_toggle_time(chip, chip->pdata->dttime);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "[avermedia][%s][%d]  failed to set toggle time\n", __func__, __LINE__);
++	/* change mode */
++	/*
++	 * force to DRP+ACC,chip->pdata->init_mode
++	 */
++	rc = pi5usb_set_mode(chip, PI5USB_DRP_ACC);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "[avermedia][%s][%d]  failed to set mode\n", __func__, __LINE__);
++	/* set error recovery state */
++	rc = pi5usb_set_chip_state(chip,
++				PI5USB_STATE_ERROR_RECOVERY);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "[avermedia][%s][%d]  failed to set error recovery state\n", __func__, __LINE__);
++	return rc;
++}
++#endif
++#if (_DECLARE_CHIP_RESET_ == TRUE)
++static int pi5usb_reset_device(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++
++	rc = i2c_smbus_write_byte_data(chip->client,
++					PI5USB_REG_RESET,
++					PI5USB_SW_RESET);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "reset fails\n");
++		return rc;
++	}
++
++	msleep(20);
++
++	rc = pi5usb_get_current_setting(chip);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "failed to read settings\n");
++	rc = pi5usb_init_reg(chip);
++	if (IS_ERR_VALUE_PI5USB(rc))
++		dev_err(cdev, "failed to init reg\n");
++
++	pi5usb_detach(chip);
++	/* clear global interrupt mask */
++	rc = pi5usb_write_masked_byte(chip->client,
++				PI5USB_REG_CONTROL,
++				PI5USB_INT_MASK,
++				PI5USB_INT_ENABLE);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to init\n", __func__, __LINE__);
++		return rc;
++	}
++	dev_info(cdev, "mode[0x%02x], host_cur[0x%02x], dttime[0x%02x]\n",
++			chip->mode, chip->dfp_power, chip->dttime);
++	return rc;
++}
++#endif
++static ssize_t fregdump_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	u8 start_reg[] = {0x01, 0x02,
++			  0x03, 0x04,
++			  0x05, 0x06,
++			  0x10, 0x11,
++			  0x12, 0x13}; /* reserved 0x06 */
++	int i = 0;
++	int rc = 0;
++	int ret = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	for (i = 0 ; i < 5; i++) {
++		rc = i2c_smbus_read_word_data(chip->client, start_reg[(i*2)]);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			pr_err("cannot read 0x%02x\n", start_reg[(i*2)]);
++			rc = 0;
++			goto dump_unlock;
++		}
++		ret += snprintf(buf + ret, 1024, "from 0x%02x read 0x%02x\n"
++						"from 0x%02x read 0x%02x\n",
++							start_reg[(i*2)],
++							(rc & 0xFF),
++							start_reg[(i*2)+1],
++							((rc >> 8) & 0xFF));
++	}
++dump_unlock:
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++DEVICE_ATTR_RO(fregdump);
++
++static ssize_t ftype_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	switch (chip->type) {
++	case PI5USB_TYPE_SNK:
++		ret = snprintf(buf, PAGE_SIZE, "SINK(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_SRC:
++		ret = snprintf(buf, PAGE_SIZE, "SOURCE(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_PWR_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "PWRACC(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_DBG_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "DEBUGACC(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_PWR_DBG_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "POWEREDDEBUGACC(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_AUD_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "AUDIOACC(%d)\n", chip->type);
++		break;
++	case PI5USB_TYPE_PWR_AUD_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "POWEREDAUDIOACC(%d)\n", chip->type);
++		break;
++	default:
++		ret = snprintf(buf, PAGE_SIZE, "NOTYPE(%d)\n", chip->type);
++		break;
++	}
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++DEVICE_ATTR_RO(ftype);
++
++static ssize_t fchip_state_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	return snprintf(buf, PAGE_SIZE,
++			STRV(PI5USB_STATE_DISABLED) " - PI5USB_STATE_DISABLED\n"
++			STRV(PI5USB_STATE_ERROR_RECOVERY) " - PI5USB_STATE_ERROR_RECOVERY\n"
++			STRV(PI5USB_STATE_UNATTACHED_SNK) " - PI5USB_STATE_UNATTACHED_SNK\n"
++			STRV(PI5USB_STATE_UNATTACHED_SRC) " - PI5USB_STATE_UNATTACHED_SRC\n");
++}
++
++static ssize_t fchip_state_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int state = 0;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &state)) {
++		mutex_lock(&chip->mlock);
++		if (((state == PI5USB_STATE_UNATTACHED_SNK) &&
++			(chip->mode & (PI5USB_SRC | PI5USB_SRC_ACC))) ||
++			((state == PI5USB_STATE_UNATTACHED_SRC) &&
++			(chip->mode & (PI5USB_SNK | PI5USB_SNK_ACC)))) {
++			mutex_unlock(&chip->mlock);
++			return -EINVAL;
++		}
++		rc = pi5usb_set_chip_state(chip, (u8)state);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			mutex_unlock(&chip->mlock);
++			return rc;
++		}
++		pi5usb_detach(chip);
++		mutex_unlock(&chip->mlock);
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fchip_state);
++
++static ssize_t fmode_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	switch (chip->mode) {
++	case PI5USB_DRP_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "DRP+ACC(%d)\n", chip->mode);
++		break;
++	case PI5USB_DRP:
++		ret = snprintf(buf, PAGE_SIZE, "DRP(%d)\n", chip->mode);
++		break;
++	case PI5USB_SNK_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "SNK+ACC(%d)\n", chip->mode);
++		break;
++	case PI5USB_SNK:
++		ret = snprintf(buf, PAGE_SIZE, "SNK(%d)\n", chip->mode);
++		break;
++	case PI5USB_SRC_ACC:
++		ret = snprintf(buf, PAGE_SIZE, "SRC+ACC(%d)\n", chip->mode);
++		break;
++	case PI5USB_SRC:
++		ret = snprintf(buf, PAGE_SIZE, "SRC(%d)\n", chip->mode);
++		break;
++	default:
++		ret = snprintf(buf, PAGE_SIZE, "UNKNOWN(%d)\n", chip->mode);
++		break;
++	}
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t fmode_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int mode = 0;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &mode)) {
++		mutex_lock(&chip->mlock);
++		/*
++		 * since device trigger to usb happens independent
++		 * from charger based on vbus, setting SRC modes
++		 * doesn't prevent usb enumeration as device
++		 * KNOWN LIMITATION
++		 */
++		rc = pi5usb_set_mode(chip, (u8)mode);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			mutex_unlock(&chip->mlock);
++			return rc;
++		}
++		rc = pi5usb_set_chip_state(chip,
++					PI5USB_STATE_ERROR_RECOVERY);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			mutex_unlock(&chip->mlock);
++			return rc;
++		}
++		pi5usb_detach(chip);
++		mutex_unlock(&chip->mlock);
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fmode);
++
++static ssize_t fdttime_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%u\n", chip->dttime);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t fdttime_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int dttime = 0;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &dttime)) {
++		mutex_lock(&chip->mlock);
++		rc = pi5usb_set_toggle_time(chip, (u8)dttime);
++		mutex_unlock(&chip->mlock);
++		if (IS_ERR_VALUE_PI5USB(rc))
++			return rc;
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fdttime);
++
++static ssize_t fhostcur_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%u\n", chip->dfp_power);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t fhostcur_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int buf = 0;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &buf)) {
++		mutex_lock(&chip->mlock);
++		rc = pi5usb_set_dfp_power(chip, (u8)buf);
++		mutex_unlock(&chip->mlock);
++		if (IS_ERR_VALUE_PI5USB(rc))
++			return rc;
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fhostcur);
++
++static ssize_t fclientcur_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%d\n", chip->ufp_power);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++DEVICE_ATTR_RO(fclientcur);
++
++static ssize_t freset_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	#if (_DECLARE_CHIP_RESET_ == TRUE)
++	struct i2c_client *client = to_i2c_client(dev);
++	
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	#endif
++	u32 reset = 0;
++	int rc = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtou32(buff, 0, &reset)) {
++		#if (_DECLARE_CHIP_RESET_ == TRUE)
++		mutex_lock(&chip->mlock);
++		rc = pi5usb_reset_device(chip);
++		mutex_unlock(&chip->mlock);
++		#endif
++		if (IS_ERR_VALUE_PI5USB(rc))
++			return rc;
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_WO(freset);
++
++static ssize_t fsw_trysnk_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%u\n", chip->pdata->try_snk_emulation);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t fsw_trysnk_store(struct device *dev,
++			struct device_attribute *attr,
++			const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int buf = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &buf) && (buf == 0 || buf == 1)) {
++		mutex_lock(&chip->mlock);
++		chip->pdata->try_snk_emulation = buf;
++		if (chip->state == PI5USB_STATE_ERROR_RECOVERY)
++			chip->triedsnk = !chip->pdata->try_snk_emulation;
++		mutex_unlock(&chip->mlock);
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fsw_trysnk);
++
++static ssize_t ftry_timeout_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%u\n", chip->pdata->ttry_timeout);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t ftry_timeout_store(struct device *dev,
++			struct device_attribute *attr,
++			const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int buf = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &buf) && (buf >= 0)) {
++		mutex_lock(&chip->mlock);
++		chip->pdata->ttry_timeout = buf;
++		mutex_unlock(&chip->mlock);
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(ftry_timeout);
++
++static ssize_t fccdebounce_timeout_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	mutex_lock(&chip->mlock);
++	ret = snprintf(buf, PAGE_SIZE, "%u\n",
++			chip->pdata->ccdebounce_timeout);
++	mutex_unlock(&chip->mlock);
++	return ret;
++}
++
++static ssize_t fccdebounce_timeout_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buff, size_t size)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int buf = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!kstrtoint(buff, 0, &buf) && (buf >= 0)) {
++		mutex_lock(&chip->mlock);
++		chip->pdata->ccdebounce_timeout = buf;
++		mutex_unlock(&chip->mlock);
++		return size;
++	}
++	return -EINVAL;
++}
++DEVICE_ATTR_RW(fccdebounce_timeout);
++
++static ssize_t ftypec_cc_orientation_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	int typec_cc_orientation = -1;
++	int rc, ret = 0;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++
++	rc = i2c_smbus_read_byte_data(chip->client, PI5USB_REG_STATUS);
++
++	if (rc < 0) {
++		pr_err("cannot read PI5USB_REG_STATUS\n");
++		rc = 0xFF;
++		ret = snprintf(buf, PAGE_SIZE, "%d\n", rc);
++	} else {
++		chip->orient = (rc & 0x30) >> 4;
++		typec_cc_orientation = chip->orient;
++		ret = snprintf(buf, PAGE_SIZE, "%d\n", typec_cc_orientation);
++	}
++	return ret;
++}
++DEVICE_ATTR_RO(ftypec_cc_orientation);
++
++static struct attribute *pi5usb_sysfs_entries[] = {
++	&dev_attr_fchip_state.attr,
++	&dev_attr_ftype.attr,
++	&dev_attr_fmode.attr,
++	&dev_attr_freset.attr,
++	&dev_attr_fdttime.attr,
++	&dev_attr_fhostcur.attr,
++	&dev_attr_fclientcur.attr,
++	&dev_attr_fsw_trysnk.attr,
++	&dev_attr_ftry_timeout.attr,
++	&dev_attr_fccdebounce_timeout.attr,
++	&dev_attr_fregdump.attr,
++	&dev_attr_ftypec_cc_orientation.attr,
++	NULL,
++};
++
++static struct attribute_group pi5usb_sysfs_group = {
++	.name = "pi5usb",
++	.attrs = pi5usb_sysfs_entries,
++};
++#if 0
++static void pi5usb_bclvl_changed(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int  rc = 0;
++	u8  status, type;
++
++	rc = i2c_smbus_read_word_data(chip->client,
++				PI5USB_REG_STATUS);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to read\n", __func__, __LINE__);
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++		return;
++	}
++	status = rc & 0xFF;
++	type = (status & PI5USB_ATTACH) ?
++			(rc >> 8) & PI5USB_TYPE_MASK : PI5USB_TYPE_INVALID;
++
++	dev_dbg(cdev, "sts[0x%02x], type[0x%02x]\n", status, type);
++	if (type == PI5USB_TYPE_SRC ||
++			type == PI5USB_TYPE_PWR_AUD_ACC ||
++			type == PI5USB_TYPE_PWR_DBG_ACC ||
++			type == PI5USB_TYPE_PWR_ACC) {
++		chip->orient = (status & 0x30) >> 4;
++		if (chip->orient == 0x01)
++			chip->orient = 0;
++		else if (chip->orient == 0x02)
++			chip->orient = 1;
++		else
++			chip->orient = 2;
++		chip->bc_lvl = status & 0x06;
++		chip->bc_lvl = (status & 0x06) >> 1;
++	}
++}
++#endif
++#if 0
++static void pi5usb_acc_changed(struct pi5usb_chip *chip)
++{
++	/* TODO */
++	/* implement acc changed work */
++}
++#endif
++static void pi5usb_src_detected(struct pi5usb_chip *chip)
++{
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	#if (_DECLARE_CHIP_RESET_ == TRUE)
++	struct device *cdev = &chip->client->dev;
++    
++	if (chip->mode & (PI5USB_SRC | PI5USB_SRC_ACC)) {
++		dev_err(cdev, "not support in source mode\n");
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++		return;
++	}
++	#endif
++	#if 0
++	if (chip->state == PI5USB_STATE_TRY_SNK)
++		cancel_delayed_work(&chip->twork);
++	#endif
++	#if (_DECLARE_MODE_SWITCH_ == TRUE)	
++	pi5usb_update_state(chip, PI5USB_STATE_ATTACHED_SNK);
++	#endif
++	chip->type = PI5USB_TYPE_SRC;
++
++	usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
++}
++
++static void pi5usb_snk_detected(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif
++    #if (_DECLARE_CHIP_RESET_ == TRUE)
++	if (chip->mode & (PI5USB_SNK | PI5USB_SNK_ACC)) {
++		dev_err(cdev, "not support in sink mode\n");
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++		return;
++	}
++    #endif
++	/* SW Try.SNK Workaround below Rev 1.2 */
++	if ((!chip->triedsnk) && (chip->mode & (PI5USB_DRP | PI5USB_DRP_ACC))) {
++		if (IS_ERR_VALUE_PI5USB(pi5usb_set_mode(chip, PI5USB_SNK)) ||
++			IS_ERR_VALUE_PI5USB(pi5usb_set_chip_state(chip,
++						PI5USB_STATE_UNATTACHED_SNK))) {
++			dev_err(cdev, "[avermedia][%s][%d]  failed to config trySnk\n", __func__, __LINE__);
++			#if (_DECLARE_CHIP_RESET_ == TRUE)
++			if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++				dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++			#endif	
++		} else {
++			#if (_DECLARE_MODE_SWITCH_ == TRUE)
++			pi5usb_update_state(chip, PI5USB_STATE_TRY_SNK);
++			#endif
++			chip->triedsnk = true;
++			#if 0
++			queue_delayed_work(chip->cc_wq, &chip->twork,
++					msecs_to_jiffies(chip->pdata->ttry_timeout));
++			#endif		
++				
++		}
++	} else {
++		/*
++		 * chip->triedsnk == true
++		 * or
++		 * mode == PI5USB_SRC/PI5USB_SRC_ACC
++		 */
++		pi5usb_set_dfp_power(chip, chip->pdata->dfp_power);
++		#if 0
++		if (chip->state == PI5USB_STATE_TRYWAIT_SRC)
++			cancel_delayed_work(&chip->twork);
++		#endif
++		#if (_DECLARE_MODE_SWITCH_ == TRUE)	
++		pi5usb_update_state(chip, PI5USB_STATE_ATTACHED_SRC);
++		#endif
++		chip->type = PI5USB_TYPE_SNK;
++
++		usb_role_switch_set_role(chip->role_sw, USB_ROLE_HOST);
++	}
++}
++
++static void pi5usb_dbg_acc_detected(struct pi5usb_chip *chip)
++{
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	#if (_DECLARE_CHIP_RESET_ == TRUE)
++	struct device *cdev = &chip->client->dev;
++    
++	if (chip->mode & (PI5USB_SRC | PI5USB_SNK | PI5USB_DRP)) {
++		dev_err(cdev, "not support accessory mode\n");
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++		return;
++	}
++	#endif
++	/*
++	 * TODO
++	 * need to implement
++	 */
++	#if (_DECLARE_MODE_SWITCH_ == TRUE)
++	pi5usb_update_state(chip, PI5USB_STATE_DEBUG_ACCESSORY);
++	#endif
++}
++
++static void pi5usb_aud_acc_detected(struct pi5usb_chip *chip)
++{
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	#if (_DECLARE_CHIP_RESET_ == TRUE)
++	struct device *cdev = &chip->client->dev;
++    
++	if (chip->mode & (PI5USB_SRC | PI5USB_SNK | PI5USB_DRP)) {
++		dev_err(cdev, "not support accessory mode\n");
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++		return;
++	}
++	#endif
++	/*
++	 * TODO
++	 * need to implement
++	 */
++	#if (_DECLARE_MODE_SWITCH_ == TRUE) 
++	pi5usb_update_state(chip, PI5USB_STATE_AUDIO_ACCESSORY);
++	#endif
++}
++#if 0
++static void pi5usb_timer_try_expired(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++
++	if (IS_ERR_VALUE_PI5USB(pi5usb_set_mode(chip, PI5USB_SRC)) ||
++		IS_ERR_VALUE_PI5USB(pi5usb_set_chip_state(chip,
++					PI5USB_STATE_UNATTACHED_SRC))) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to config tryWaitSrc\n", __func__, __LINE__);
++		if (IS_ERR_VALUE_PI5USB(pi5usb_reset_device(chip)))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to reset\n", __func__, __LINE__);
++	} else {
++		#if (_DECLARE_MODE_SWITCH_ == TRUE)
++		pi5usb_update_state(chip, PI5USB_STATE_TRYWAIT_SRC);
++		#endif
++		queue_delayed_work(chip->cc_wq, &chip->twork,
++			msecs_to_jiffies(chip->pdata->ccdebounce_timeout));
++		
++	}
++}
++#endif
++static void pi5usb_detach(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++    #ifdef PI5USB_DEBUG
++	dev_info(cdev, "[avermedia][%s][%d] type[0x%02x] chipstate[0x%02x]\n",
++			__func__, __LINE__, chip->type, chip->state);
++	#endif		
++	return;
++			
++	switch (chip->state) {
++	case PI5USB_STATE_ATTACHED_SRC:
++		pi5usb_init_force_dfp_power(chip);
++		usb_role_switch_set_role(chip->role_sw, USB_ROLE_NONE);
++		break;
++	case PI5USB_STATE_ATTACHED_SNK:
++		usb_role_switch_set_role(chip->role_sw, USB_ROLE_NONE);
++		break;
++	case PI5USB_STATE_DEBUG_ACCESSORY:
++	case PI5USB_STATE_AUDIO_ACCESSORY:
++		break;
++	case PI5USB_STATE_TRY_SNK:
++	case PI5USB_STATE_TRYWAIT_SRC:
++	#if 0
++		cancel_delayed_work(&chip->twork);
++	#endif	
++		break;
++	case PI5USB_STATE_DISABLED:
++	case PI5USB_STATE_ERROR_RECOVERY:
++		break;
++	case PI5USB_STATE_TRY_SRC:
++	case PI5USB_STATE_TRYWAIT_SNK:
++	default:
++		dev_err(cdev, "[avermedia][%s][%d]  Invalid chipstate[0x%02x]\n", __func__, __LINE__, chip->state);
++		break;
++	}
++
++	if (chip->triedsnk && chip->pdata->try_snk_emulation) {
++		if (IS_ERR_VALUE_PI5USB(pi5usb_set_mode(chip,
++						chip->pdata->init_mode)) ||
++			IS_ERR_VALUE_PI5USB(pi5usb_set_chip_state(chip,
++						PI5USB_STATE_ERROR_RECOVERY))) {
++			dev_err(cdev, "[avermedia][%s][%d]  failed to set init mode\n", __func__, __LINE__);
++		}
++	}
++	chip->type = PI5USB_TYPE_INVALID;
++	chip->bc_lvl = PI5USB_SNK_0MA;
++	chip->ufp_power = 0;
++	chip->triedsnk = !chip->pdata->try_snk_emulation;
++	chip->try_attcnt = 0;
++	#if (_DECLARE_MODE_SWITCH_ == TRUE)
++	pi5usb_update_state(chip, PI5USB_STATE_ERROR_RECOVERY);
++	#endif
++}
++
++static bool pi5usb_is_vbus_off(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif
++	rc = i2c_smbus_read_byte_data(chip->client,
++				PI5USB_REG_STATUS);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to read status\n", __func__, __LINE__);
++		return false;
++	}
++
++	return !((rc & PI5USB_ATTACH) && (rc & PI5USB_VBUS_OK));
++}
++
++static bool pi5usb_is_vbus_on(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif
++	rc = i2c_smbus_read_byte_data(chip->client, PI5USB_REG_STATUS);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to read status\n", __func__, __LINE__);
++		return false;
++	}
++	return !!(rc & PI5USB_VBUS_OK);
++}
++
++/* workaround BC Level detection plugging slowly with C ot A on Rev1.0 */
++static bool pi5usb_bclvl_detect_wa(struct pi5usb_chip *chip,
++							u8 status, u8 type)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc = 0;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif
++	if (((type == PI5USB_TYPE_SRC) ||
++		((type == PI5USB_TYPE_INVALID) && (status & PI5USB_VBUS_OK))) &&
++		!(status & PI5USB_BCLVL_MASK) &&
++		(chip->try_attcnt < PI5USB_MAX_TRY_COUNT)) {
++		rc = pi5usb_set_chip_state(chip,
++					PI5USB_STATE_ERROR_RECOVERY);
++		if (IS_ERR_VALUE_PI5USB(rc)) {
++			dev_err(cdev, "[avermedia][%s][%d]  failed to set error recovery state\n", __func__, __LINE__);
++			goto err;
++		}
++		chip->try_attcnt++;
++		msleep(100);
++		/*
++		 * when cable is unplug during bc level workaournd,
++		 * detach interrupt does not occur
++		 */
++		if (pi5usb_is_vbus_off(chip)) {
++			chip->try_attcnt = 0;
++			dev_info(cdev, "[avermedia][%s][%d] vbus is off\n", __func__, __LINE__);
++		}
++		return true;
++	}
++err:
++	chip->try_attcnt = 0;
++	return false;
++}
++
++static void pi5usb_attach(struct pi5usb_chip *chip)
++{
++	struct device *cdev = &chip->client->dev;
++	int rc;
++	u8 status, type;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif	
++	return;
++
++	/* get status and type */
++	rc = i2c_smbus_read_word_data(chip->client, PI5USB_REG_STATUS);
++	if (IS_ERR_VALUE_PI5USB(rc)) {
++		dev_err(cdev, "[avermedia][%s][%d]  failed to read status\n", __func__, __LINE__);
++		return;
++	}
++	status = rc & 0xFF;
++	type = (status & PI5USB_ATTACH) ?
++			(rc >> 8) & PI5USB_TYPE_MASK : PI5USB_TYPE_INVALID;
++	dev_info(cdev, "[avermedia][%s][%d] sts[0x%02x], type[0x%02x]\n", __func__, __LINE__, status, type);
++
++	if ((chip->state != PI5USB_STATE_ERROR_RECOVERY) &&
++		(chip->state != PI5USB_STATE_TRY_SNK) &&
++		(chip->state != PI5USB_STATE_TRYWAIT_SRC)) {
++		rc = pi5usb_set_chip_state(chip, PI5USB_STATE_ERROR_RECOVERY);
++		if (IS_ERR_VALUE_PI5USB(rc))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to set error recovery\n", __func__, __LINE__);
++		pi5usb_detach(chip);
++		dev_err(cdev, "[avermedia][%s][%d]  Invalid chipstate[0x%02x]\n", __func__, __LINE__, chip->state);
++		return;
++	}
++
++	chip->orient = (status & 0x30) >> 4;
++	if (chip->orient == 0x01)
++		chip->orient = 0;
++	else if (chip->orient == 0x02)
++		chip->orient = 1;
++	else
++		chip->orient = 2;
++
++	if ((chip->dev_id == PI5USB_REV10) &&
++		pi5usb_bclvl_detect_wa(chip, status, type)) {
++		return;
++	}
++
++	switch (type) {
++	case PI5USB_TYPE_SRC:  //The partner is a source
++		pi5usb_src_detected(chip);
++		break;
++	case PI5USB_TYPE_SNK: //The partner is a sink
++		pi5usb_snk_detected(chip);
++		break;
++
++	case PI5USB_TYPE_PWR_ACC:
++		chip->type = type;
++		break;
++
++	case PI5USB_TYPE_DBG_ACC:
++	case PI5USB_TYPE_PWR_DBG_ACC:
++		pi5usb_dbg_acc_detected(chip);
++		chip->type = type;
++		if (pi5usb_is_vbus_on(chip)) {
++			dev_err(cdev, "[avermedia][%s][%d]  vbus voltage was high\n", __func__, __LINE__);
++			break;
++		}
++		break;
++	case PI5USB_TYPE_AUD_ACC:
++	case PI5USB_TYPE_PWR_AUD_ACC:
++		pi5usb_aud_acc_detected(chip);
++		chip->type = type;
++		break;
++	case PI5USB_TYPE_INVALID:
++		pi5usb_detach(chip);
++		dev_err(cdev, "[avermedia][%s][%d]  Invalid type[0x%02x]\n", __func__, __LINE__, type);
++		break;
++	default:
++		rc = pi5usb_set_chip_state(chip,
++				PI5USB_STATE_ERROR_RECOVERY);
++		if (IS_ERR_VALUE_PI5USB(rc))
++			dev_err(cdev, "[avermedia][%s][%d]  failed to set error recovery\n", __func__, __LINE__);
++		pi5usb_detach(chip);
++		dev_err(cdev, "[avermedia][%s][%d]  Unknwon type[0x%02x]\n", __func__, __LINE__, type);
++		break;
++	}
++}
++#if 0
++static void pi5usb_timer_work_handler(struct work_struct *work)
++{
++	struct pi5usb_chip *chip =
++			container_of(work, struct pi5usb_chip, twork.work);
++	struct device *cdev = &chip->client->dev;
++
++	mutex_lock(&chip->mlock);
++	if (chip->state == PI5USB_STATE_TRY_SNK) {
++		if (pi5usb_is_vbus_on(chip)) {
++			if (IS_ERR_VALUE_PI5USB(pi5usb_set_mode(chip,	chip->pdata->init_mode)))
++				dev_err(cdev, "[avermedia][%s][%d]  failed to set init mode\n", __func__, __LINE__);
++			chip->triedsnk = !chip->pdata->try_snk_emulation;
++			mutex_unlock(&chip->mlock);
++			return;
++		}
++		pi5usb_timer_try_expired(chip);
++	} else if (chip->state == PI5USB_STATE_TRYWAIT_SRC) {
++		pi5usb_detach(chip);
++	}
++	mutex_unlock(&chip->mlock);
++}
++#endif
++//static void irq_delay_function(struct work_struct *delay_work)
++//{
++//    msleep(30);
++//}
++static void pi5usb_work_handler(struct work_struct *work)
++{
++	struct pi5usb_chip *chip =
++			container_of(work, struct pi5usb_chip, twork.work);
++	struct i2c_client *client = chip->client;
++	struct device *cdev = &client->dev;
++	//int rc;
++	#ifdef PI5USB_DEBUG
++	unsigned char vconn_status = 0x00; //Variable for VCONN switch status;
++	#endif
++    unsigned char int_status = 0x00;   //Interrupt status;
++    unsigned char cc_status =0x00;
++    unsigned char port_status=0x00;
++    unsigned char control_status;
++	int ret;
++	//u8 int_sts;
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++#endif	
++
++#if 0
++	__pm_stay_awake(chip->wlock);
++#endif	
++	mutex_lock(&chip->mlock);
++#if 1	//enable INT mask
++    pi5usb_write_buf[1] = 0x47;
++	ret = i2c_smbus_write_i2c_block_data(client, 0x01,
++					    2, pi5usb_write_buf);
++#endif	
++	ret = pi5usb_read_internal_regs(chip->client);//here pi5usb_read_buf
++	
++	if (ret != 4/*IS_ERR_VALUE_PI5USB(rc)*/) {
++		dev_err(cdev, "[avermedia][%s][%d]  pi5usb failed to read REG_INT\n", __func__, __LINE__);
++		//goto unlock;
++	}
++	
++	control_status = pi5usb_read_buf[1];
++	#ifdef PI5USB_DEBUG
++	if(1) //Debug: VCONN connected to 5V power supply, and monitor switch status.
++    {
++        vconn_status = pi5usb_read_buf[2];
++        if(vconn_status & 0x80)
++            printk("[avermedia][%s][%d] recover from fault condition.\n", __func__, __LINE__);
++        if(vconn_status & 0x44)
++            printk("[avermedia][%s][%d] VCONN Over-current protection detected. If not use VCONN, please ignore it.\n", __func__, __LINE__);
++        if(vconn_status & 0x24)
++            printk("[avermedia][%s][%d] VCONN Over-voltage protection detected. If not use VCONN, please ignore it.\n", __func__, __LINE__);
++        if(vconn_status & 0x0C) 
++            printk("[avermedia][%s][%d] VCONN Over-temperature protection detected. If not use VCONN, please ignore it.\n", __func__, __LINE__);
++        if(vconn_status & 0x04)
++            printk("[avermedia][%s][%d] VCONN switch detector fault. If not use VCONN, please ignore it.\n", __func__, __LINE__);
++    }
++    #endif
++    int_status = pi5usb_read_buf[2];
++    
++    if(int_status & 0x02)
++    {
++		#ifdef PI5USB_DEBUG
++        printk("[avermedia][%s][%d]Unpluged...\n", __func__, __LINE__);
++        #endif
++        pi5usb_detach(chip);
++        //switch_off_VBUS_PWR(); //CPU switch off the VBUS power supply when port unpluged
++    }
++    if(int_status & 0x01)
++    {
++		#ifdef PI5USB_DEBUG
++        printk("[avermedia][%s][%d]Plug in...\n", __func__, __LINE__);
++        #endif
++        pi5usb_attach(chip);
++	}
++        
++    cc_status = pi5usb_read_buf[3];
++    #ifdef PI5USB_DEBUG
++    if(cc_status & 0x01)
++        printk("[avermedia][%s][%d]CC1 connected.\n", __func__, __LINE__);
++    if(cc_status & 0x02)
++        printk("[avermedia][%s][%d]CC2 connected.\n", __func__, __LINE__);
++    #endif    
++    port_status = (pi5usb_read_buf[3]>>2) & 0x07;
++    
++    if ((cc_status & 0x01)|(cc_status & 0x02))   
++    {
++		switch(port_status)
++        {
++			case 1: 
++			    #ifdef PI5USB_DEBUG
++			    printk("[avermedia][%s][%d]Device plug in.\n", __func__, __LINE__);
++			    #endif
++                //switch_on_VBUS_PWR(); //CPU switch on the VBUS power supply when UFP/Device plug in
++				usb_role_switch_set_role(chip->role_sw, USB_ROLE_HOST);
++                break;
++            case 2:
++                #ifdef PI5USB_DEBUG
++                printk("[avermedia][%s][%d]Host plug in.\n", __func__, __LINE__);
++                #endif
++				usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
++                break;
++            case 3:
++                #ifdef PI5USB_DEBUG
++                printk("[avermedia][%s][%d]Audio Adapter Accessory plug in.\n", __func__, __LINE__);
++                #endif
++                usb_role_switch_set_role(chip->role_sw, USB_ROLE_HOST);
++                break; 
++            case 4:
++                #ifdef PI5USB_DEBUG
++                printk("[avermedia][%s][%d]Debug Accessory plug in.\n", __func__, __LINE__);
++                #endif
++                usb_role_switch_set_role(chip->role_sw, USB_ROLE_NONE);
++                break;        
++            default:
++                break;     	
++	    }	
++	}
++	else
++	{
++		#ifdef PI5USB_DEBUG
++		printk("[avermedia][%s][%d]Port without CC detected.\n", __func__, __LINE__);
++		#endif
++		usb_role_switch_set_role(chip->role_sw, USB_ROLE_NONE);
++	} 
++
++	pi5usb_write_buf[1] = 0x46; //disable INT mask
++	ret = i2c_smbus_write_i2c_block_data(chip->client, 0x01, 2, pi5usb_write_buf);	
++#if 0	
++	if(pi5usb_read_buf[3]==0x04) //special for process
++	{
++	 /*
++	 * TODO
++	 * need to implement
++	 */
++	    #ifdef PI5USB_DEBUG
++		printk("otg spectial case.\n");
++		#endif
++		pi5usb_write_buf[1] = 0x01;
++		ret = i2c_smbus_write_i2c_block_data(chip->client, 0x01,
++					    2, pi5usb_write_buf);
++		msleep(30);
++		pi5usb_write_buf[1] = control_status;	
++		ret = i2c_smbus_write_i2c_block_data(chip->client, 0x01,
++					    2, pi5usb_write_buf);	
++		msleep(10);			    	   	
++	}
++#endif
++	//rc = i2c_smbus_read_byte_data(chip->client, PI5USB_REG_INT);
++	//rc = pi5usb_read_device_irq(chip->client);
++	
++
++	//int_sts = rc & PI5USB_OTG_INT_STS_MASK;
++	//dev_info(cdev, "[avermedia][%s][%d] int_sts[0x%02x]\n", __func__, __LINE__, int_sts);
++	//if (int_sts & PI5USB_OTG_INT_DETACH) {
++	//	pi5usb_detach(chip);
++	//} else {
++	//	if (int_sts & PI5USB_OTG_INT_ATTACH)
++	//		pi5usb_attach(chip);
++	//	if (int_sts & PI5USB_INT_BCLVL)
++	//		pi5usb_bclvl_changed(chip);
++	//	if (int_sts & PI5USB_INT_ACC_CH)
++	//		pi5usb_acc_changed(chip);
++	//}
++//unlock:
++	mutex_unlock(&chip->mlock);
++	#if 0
++	__pm_relax(chip->wlock);
++	#endif
++	enable_irq(client->irq);
++}
++
++//atomic_t irq_in_otg_progress = ATOMIC_INIT(0);
++
++static irqreturn_t pi5usb_irq_handler(int irq, void *data)
++{
++	struct pi5usb_chip *chip = (struct pi5usb_chip *)data;
++	struct i2c_client *client = chip->client;
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!chip)
++		return IRQ_HANDLED;
++
++	disable_irq_nosync(client->irq);
++	/*
++	 * wake_lock_timeout, prevents multiple suspend entries
++	 * before charger gets chance to trigger usb core for device
++	 */
++	//if (atomic_xchg(&irq_in_otg_progress, 1))
++    //    return IRQ_HANDLED;
++         
++	#if 0
++	__pm_wakeup_event(chip->wlock, jiffies_to_msecs(PI5USB_WAKE_LOCK_TIMEOUT));
++	#endif
++	queue_delayed_work(chip->cc_wq, &chip->twork, msecs_to_jiffies(500));
++	
++	//atomic_set(&irq_in_otg_progress, 0);
++	return IRQ_HANDLED;
++}
++
++static int pi5usb_role_sw_get(struct pi5usb_chip *chip)
++{
++	int err;
++	struct fwnode_handle *typec;
++	struct fwnode_handle *child_node = NULL;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	chip->role_sw = devm_kzalloc(&chip->client->dev, sizeof(chip->role_sw), GFP_KERNEL);
++
++	if (!chip->role_sw)
++		return -ENOMEM;
++
++	typec = dev_fwnode(&chip->client->dev);
++	if (!typec)
++		return -ENODEV;
++
++	child_node = fwnode_get_named_child_node(typec, "connector");
++
++	chip->role_sw = fwnode_usb_role_switch_get(child_node);
++	if (IS_ERR_OR_NULL(chip->role_sw)) {
++		err = PTR_ERR(chip->role_sw);
++		chip->role_sw = NULL;
++		if (err == -EPROBE_DEFER) {
++			fwnode_handle_put(child_node);
++			#ifdef PI5USB_DEBUG
++			printk("[avermedia][%s][%d]....switch not ready\n",__func__, __LINE__);
++			#endif
++			return err;
++		}
++		dev_err(&chip->client->dev, "no role switch found\n");
++	}
++
++	fwnode_handle_put(child_node);
++	return 0;
++
++}
++
++static int pi5usb_pm_suspend(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	if (device_may_wakeup(&client->dev))
++		enable_irq_wake(client->irq);
++	disable_irq(client->irq);
++	pi5usb_set_mode(chip, PI5USB_SNK);
++	return 0;
++}
++
++static int pi5usb_pm_resume(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	enable_irq(client->irq);
++	if (device_may_wakeup(&client->dev))
++		disable_irq_wake(client->irq);
++	pi5usb_set_mode(chip, PI5USB_DRP_ACC);
++	return 0;
++}
++
++static SIMPLE_DEV_PM_OPS(pi5usb_dev_pm_ops,
++			pi5usb_pm_suspend, pi5usb_pm_resume);
++
++static int pi5usb_probe(struct i2c_client *client)
++{
++	struct pi5usb_chip *chip = NULL;
++	struct device *cdev = &client->dev;
++	struct pi5usb_data *data;
++	int ret, chip_vid;
++	//int ret;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	ret = pi5usb_read_internal_regs(client);
++	if (ret < 0) {
++		dev_err(cdev, "[avermedia] pi5usb not ready to support\n");
++		return -EINVAL;
++	}
++	
++	chip_vid = pi5usb_read_device_id(client);
++	
++	ret = pi5usb_initial(client);
++	
++	if (ret)
++	{
++		#ifdef PI5USB_DEBUG
++	    printk("[avermedia][%s][%d] initial fail\n",__func__, __LINE__);
++	    #endif
++	    return -EINVAL;
++	}
++	else
++	{
++		#ifdef PI5USB_DEBUG
++	    printk("[avermedia][%s][%d] initial reg\n",__func__, __LINE__);
++	    #endif
++	}
++	
++	chip = devm_kzalloc(cdev, sizeof(struct pi5usb_chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	data = devm_kzalloc(cdev, sizeof(struct pi5usb_data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	chip->dev_id = chip_vid;
++	chip->client = client;
++
++	i2c_set_clientdata(client, chip);
++
++	ret = pi5usb_role_sw_get(chip);
++	#if 0
++	if (ret) {
++		if (ret != -EPROBE_DEFER)
++			dev_err(&chip->client->dev, "[avermedia][%s][%d] pi5usb_role_sw_get failed - %d\n", __func__, __LINE__, ret);
++		if (ret == -EPROBE_DEFER)
++			dev_err(&chip->client->dev, "[avermedia][%s][%d] pi5usb_reload_ - %d\n", __func__, __LINE__, ret);	
++				
++	    //goto destroy_workqueue;			
++	}	
++    #endif
++	data->init_mode = PI5USB_DRP_ACC;
++	data->dfp_power = PI5USB_HOST_DEFAULT;
++	data->dttime = PI5USB_TGL_35MS;
++	data->try_snk_emulation = true;
++	data->ttry_timeout = PI5USB_TRY_TIMEOUT;
++	data->ccdebounce_timeout = PI5USB_CC_DEBOUNCE_TIMEOUT;
++
++	chip->pdata = data;
++	chip->type = PI5USB_TYPE_INVALID;
++	chip->state = PI5USB_STATE_ERROR_RECOVERY;
++	chip->bc_lvl = PI5USB_SNK_0MA;
++	chip->ufp_power = 0;
++	chip->triedsnk = !chip->pdata->try_snk_emulation;
++	chip->try_attcnt = 0;
++#if 1
++	chip->cc_wq = alloc_ordered_workqueue("pi5usb-wq", WQ_HIGHPRI);
++	if (!chip->cc_wq)
++		return -ENOMEM;
++#else
++    chip->cc_wq = NULL;
++#endif
++
++	INIT_DELAYED_WORK(&chip->twork, pi5usb_work_handler);
++	
++#if 0	
++	INIT_DELAYED_WORK(&chip->twork, pi5usb_timer_work_handler);
++#endif
++
++#if 0	
++	chip->wlock = wakeup_source_register(cdev, "pi5usb-wake");
++#else
++    chip->wlock = NULL;
++#endif	
++	mutex_init(&chip->mlock);
++
++	ret = devm_request_threaded_irq(cdev, client->irq,
++			  pi5usb_irq_handler, NULL,
++			  IRQF_ONESHOT, /*dev_name(cdev)*/"pi5usb-wakeup",
++			  chip);
++	if (ret)
++	{
++		dev_err(cdev, "[avermedia][%s][%d] devm_request_threaded_irq fail\n", __func__, __LINE__);
++		goto destroy_workqueue;
++	}
++
++	ret = sysfs_create_group(&cdev->kobj, &pi5usb_sysfs_group);
++	if (ret) {
++		dev_err(cdev, "[avermedia][%s][%d] could not create devices\n", __func__, __LINE__);
++		goto destroy_workqueue;
++	}
++
++	ret = enable_irq_wake(client->irq);
++	if (ret) {
++		dev_err(cdev, "[avermedia][%s][%d] enable_irq_wake failed\n", __func__, __LINE__);
++		goto destroy_workqueue;
++	}
++#if 1	
++    if(pi5usb_read_buf[3] == 0xaa || pi5usb_read_buf[3] == 0xa9)
++    {   
++        //pi5usb_detach(chip);
++        #ifdef PI5USB_DEBUG
++        printk("While load pi5usb driver ==> Host plug in\n");
++        #endif
++        usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
++        
++    }
++    else if (pi5usb_read_buf[3] == 0x05 || pi5usb_read_buf[3] == 0x06)
++    {
++        //pi5usb_detach(chip);
++        #ifdef PI5USB_DEBUG
++        printk("While load pi5usb driver ==> Device plug in\n");
++        #endif
++        usb_role_switch_set_role(chip->role_sw, USB_ROLE_HOST);
++    }
++    else
++    {
++		#ifdef PI5USB_DEBUG
++        printk("While load pi5usb driver ==> No Device or Host plug in\n");
++        #endif
++    }
++#endif    	
++
++#if (_DECLARE_CHIP_RESET_ == TRUE)
++	pi5usb_reset_device(chip);
++#endif
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][done]\n", __func__, __LINE__);
++	#endif
++	return 0;
++
++destroy_workqueue:
++	dev_info(cdev, "[avermedia][%s][%d] destroy_workqueue\n", __func__, __LINE__);
++	destroy_workqueue(chip->cc_wq);
++	mutex_destroy(&chip->mlock);
++
++#if 0
++	wakeup_source_unregister(chip->wlock);
++#endif
++#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty retry...]\n", __func__, __LINE__);
++	#endif
++	return ret;
++}
++
++static void pi5usb_remove(struct i2c_client *client)
++{
++	struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	struct device *cdev = &client->dev;
++    #ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++    #endif
++	if (!chip)
++		return;
++
++	sysfs_remove_group(&cdev->kobj, &pi5usb_sysfs_group);
++	destroy_workqueue(chip->cc_wq);
++	mutex_destroy(&chip->mlock);
++	#if 0
++	wakeup_source_unregister(chip->wlock);
++	#endif
++}
++
++static void pi5usb_shutdown(struct i2c_client *client)
++{
++	#ifdef PI5USB_DEBUG
++	printk("[avermedia][%s][%d][enrty]\n", __func__, __LINE__);
++	#endif
++	//struct pi5usb_chip *chip = i2c_get_clientdata(client);
++	//struct device *cdev = &client->dev;
++    /*
++	 * TODO
++	 * need to implement
++	 */
++	disable_irq(client->irq);
++	//if (IS_ERR_VALUE_PI5USB(pi5usb_set_mode(chip, PI5USB_SNK)) ||
++	//		IS_ERR_VALUE_PI5USB(pi5usb_set_chip_state(chip,
++	//				PI5USB_STATE_ERROR_RECOVERY)))
++	//	dev_err(cdev, "[avermedia][%s][%d]  failed to set sink mode\n", __func__, __LINE__);
++}
++
++static const struct i2c_device_id pi5usb_id_table[] = {
++	{"pi5usb", 0},
++	{},
++};
++MODULE_DEVICE_TABLE(i2c, pi5usb_id_table);
++
++static const struct of_device_id pi5usb_match_table[] = {
++	{ .compatible = "nvidia,pi5usb", },
++	{ },
++};
++MODULE_DEVICE_TABLE(of, pi5usb_match_table);
++
++static struct i2c_driver pi5usb_i2c_driver = {
++
++	.driver = {
++		.name = "pi5usb",
++		.owner = THIS_MODULE,
++		.of_match_table = pi5usb_match_table,
++		.pm = &pi5usb_dev_pm_ops,
++	},
++		.probe = pi5usb_probe,
++		.remove = pi5usb_remove,
++		.shutdown = pi5usb_shutdown,
++		.id_table = pi5usb_id_table,
++
++};
++
++module_i2c_driver(pi5usb_i2c_driver)
++
++MODULE_AUTHOR("jude84.kim@lge.com");
++MODULE_AUTHOR("AVerMedia Technologies, Inc.");
++MODULE_DESCRIPTION("I2C bus driver for USB Type-C");
++MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/tegra/tegra_asoc_machine.c b/sound/soc/tegra/tegra_asoc_machine.c
+index 192e969..e6bb3e5 100644
+--- a/sound/soc/tegra/tegra_asoc_machine.c
++++ b/sound/soc/tegra/tegra_asoc_machine.c
+@@ -882,33 +882,33 @@ static const struct tegra_asoc_data tegra_rt5677_data = {
+ 	.add_hp_jack = true,
+ };
+ 
+-/* RT5640 machine */
++/* RT5616 machine */
+ 
+-SND_SOC_DAILINK_DEFS(rt5640_aif1,
++SND_SOC_DAILINK_DEFS(rt5616_aif1,
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()),
+-	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "rt5640-aif1")),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "rt5616-aif1")),
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
+-static struct snd_soc_dai_link tegra_rt5640_dai = {
+-	.name = "RT5640",
+-	.stream_name = "RT5640 PCM",
++static struct snd_soc_dai_link tegra_rt5616_dai = {
++	.name = "RT5616",
++	.stream_name = "RT5616 PCM",
+ 	.init = tegra_asoc_machine_init,
+ 	.dai_fmt = SND_SOC_DAIFMT_I2S |
+ 		   SND_SOC_DAIFMT_NB_NF |
+ 		   SND_SOC_DAIFMT_CBS_CFS,
+-	SND_SOC_DAILINK_REG(rt5640_aif1),
++	SND_SOC_DAILINK_REG(rt5616_aif1),
+ };
+ 
+-static struct snd_soc_card snd_soc_tegra_rt5640 = {
+-	.components = "codec:rt5640",
+-	.dai_link = &tegra_rt5640_dai,
++static struct snd_soc_card snd_soc_tegra_rt5616 = {
++	.components = "codec:rt5616",
++	.dai_link = &tegra_rt5616_dai,
+ 	.num_links = 1,
+ 	.fully_routed = true,
+ };
+ 
+-static const struct tegra_asoc_data tegra_rt5640_data = {
++static const struct tegra_asoc_data tegra_rt5616_data = {
+ 	.mclk_rate = tegra_machine_mclk_rate_256,
+-	.card = &snd_soc_tegra_rt5640,
++	.card = &snd_soc_tegra_rt5616,
+ 	.add_common_dapm_widgets = true,
+ 	.add_common_controls = true,
+ 	.add_common_snd_ops = true,
+@@ -991,7 +991,7 @@ static const struct of_device_id tegra_machine_of_match[] = {
+ 	{ .compatible = "nvidia,tegra-audio-wm9712", .data = &tegra_wm9712_data },
+ 	{ .compatible = "nvidia,tegra-audio-wm8753", .data = &tegra_wm8753_data },
+ 	{ .compatible = "nvidia,tegra-audio-rt5677", .data = &tegra_rt5677_data },
+-	{ .compatible = "nvidia,tegra-audio-rt5640", .data = &tegra_rt5640_data },
++	{ .compatible = "nvidia,tegra-audio-rt5616", .data = &tegra_rt5616_data },
+ 	{ .compatible = "nvidia,tegra-audio-alc5632", .data = &tegra_rt5632_data },
+ 	{ .compatible = "nvidia,tegra-audio-rt5631", .data = &tegra_rt5631_data },
+ 	{},
+diff --git a/sound/soc/tegra/tegra_codecs.c b/sound/soc/tegra/tegra_codecs.c
+index 554c951..ce9b028 100644
+--- a/sound/soc/tegra/tegra_codecs.c
++++ b/sound/soc/tegra/tegra_codecs.c
+@@ -9,7 +9,7 @@
+ #include <sound/soc.h>
+ #include <sound/simple_card_utils.h>
+ 
+-#include "../../../sound/soc/codecs/rt5640.h"
++#include "../../../sound/soc/codecs/rt5616.h"
+ #include "../../../sound/soc/codecs/rt5659.h"
+ #include "../../../sound/soc/codecs/sgtl5000.h"
+ #include "tegra_codecs.h"
+@@ -264,13 +264,13 @@ int tegra_codecs_runtime_setup(struct snd_soc_pcm_runtime *rtd,
+ 
+ 	}
+ 
+-	vrtd = find_rtd(rtd, "rt5640-playback");
++	vrtd = find_rtd(rtd, "rt5616-playback");
+ 	if (vrtd) {
+ 		props = simple_priv_to_props(simple, vrtd->num);
+ 		aud_mclk = props->mclk_fs * srate;
+ 
+ 		err = snd_soc_dai_set_sysclk(vrtd->dais[vrtd->dai_link->num_cpus],
+-					     RT5640_SCLK_S_MCLK,
++					     RT5616_SCLK_S_MCLK,
+ 					     aud_mclk, SND_SOC_CLOCK_IN);
+ 		if (err < 0) {
+ 			dev_err(card->dev, "dais[%d] clock not set\n",
+@@ -291,12 +291,12 @@ int tegra_codecs_runtime_setup(struct snd_soc_pcm_runtime *rtd,
+ 
+ 	}
+ 
+-	vrtd = find_rtd(rtd, "rt5640-codec-sysclk-bclk1");
++	vrtd = find_rtd(rtd, "rt5616-codec-sysclk-bclk1");
+ 	if (vrtd) {
+ 		props = simple_priv_to_props(simple, vrtd->num);
+ 		aud_mclk = props->mclk_fs * srate;
+ 
+-		err = set_pll_sysclk(vrtd, RT5640_PLL1_S_BCLK1, RT5640_SCLK_S_PLL1,
++		err = set_pll_sysclk(vrtd, RT5616_PLL1_S_BCLK1, RT5616_SCLK_S_PLL1,
+ 				     srate, channels, width, aud_mclk);
+ 		if (err < 0)
+ 			return err;
+@@ -316,9 +316,9 @@ int tegra_codecs_init(struct snd_soc_card *card)
+ 
+ 	for (i = 0; i < card->num_links; i++) {
+ 		if (strstr(dai_links[i].name, "rt565x-playback") ||
+-		    strstr(dai_links[i].name, "rt5640-playback") ||
++		    strstr(dai_links[i].name, "rt5616-playback") ||
+ 		    strstr(dai_links[i].name, "rt565x-codec-sysclk-bclk1") ||
+-		    strstr(dai_links[i].name, "rt5640-codec-sysclk-bclk1"))
++		    strstr(dai_links[i].name, "rt5616-codec-sysclk-bclk1"))
+ 			dai_links[i].init = tegra_machine_rt56xx_init;
+ 		else if (strstr(dai_links[i].name, "fe-pi-audio-z-v2"))
+ 			dai_links[i].init = tegra_machine_fepi_init;

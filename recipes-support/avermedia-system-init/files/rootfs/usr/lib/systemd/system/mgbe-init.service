@@ -1,0 +1,17 @@
+[Unit]
+Description=MGBE network interface initialization
+# Ordering only: bringing the links up after NetworkManager has created its
+# profiles keeps it from flapping them. The script only runs 'ip link set up',
+# so it needs the interfaces to exist, not a configured network.
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/mgbe-init.sh
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target
